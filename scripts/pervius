@@ -1,0 +1,13 @@
+#!/bin/bash
+# Runs the patched Go toolchain for QNX 8.0 on aarch64, linking through qcc.
+#   scripts/pervius build ./cmd/app
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="${PERVIUS_GOROOT:-$root/go}/bin:$PATH"
+export GOOS=qnx GOARCH=arm64 CGO_ENABLED=0 GOTOOLCHAIN=local
+export CC="$root/scripts/qnx-cc"
+# qcc runs in the build container, which sees the repository but not the
+# host's temporary directory, so the linker's work files must live here.
+export TMPDIR="$root/.tmp"
+mkdir -p "$TMPDIR"
+exec go "$@"

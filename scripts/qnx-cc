@@ -1,0 +1,10 @@
+#!/bin/bash
+# Runs qcc for aarch64le inside the QNX build container (env/setup-container.sh).
+# The container mounts the repository at the same path, so arguments and the
+# working directory mean the same thing inside and outside.
+set -euo pipefail
+container="${PERVIUS_CONTAINER:-qnx-build}"
+dir="$PWD"
+docker exec "$container" test -d "$dir" || dir=/
+exec docker exec -i -w "$dir" -e TMPDIR="${TMPDIR:-/tmp}" "$container" \
+	bash -c 'source "$HOME/qnx800/qnxsdp-env.sh" >/dev/null && exec qcc -Vgcc_ntoaarch64le "$@"' qcc "$@"
