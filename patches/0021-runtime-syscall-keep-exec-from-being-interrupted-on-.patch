@@ -1,0 +1,128 @@
+From f0c4c1b9f037240630199eb7ff4515c4fe15bd42 Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 12:01:07 -0500
+Subject: [PATCH 21/23] runtime, syscall: keep exec from being interrupted on
+ qnx
+
+QNX's execve is a message to the process manager and returns EINTR if a
+signal arrives first, as Darwin's does (issue 41702). Hold back
+preemption signals during exec as on Darwin, and retry execve on EINTR.
+---
+ src/runtime/proc.go        | 10 +++++-----
+ src/runtime/signal_unix.go | 12 ++++++------
+ src/syscall/syscall_qnx.go | 14 +++++++++++++-
+ 3 files changed, 24 insertions(+), 12 deletions(-)
+
+diff --git a/src/runtime/proc.go b/src/runtime/proc.go
+index 00c15c3..2a5378a 100644
+--- a/src/runtime/proc.go
++++ b/src/runtime/proc.go
+@@ -2070,7 +2070,7 @@ found:
+ 	checkdead()
+ 	unlock(&sched.lock)
+ 
+-	if GOOS == "darwin" || GOOS == "ios" {
++	if GOOS == "darwin" || GOOS == "ios" || GOOS == "qnx" {
+ 		// Make sure pendingPreemptSignals is correct when an M exits.
+ 		// For #41702.
+ 		if mp.signalPending.Load() != 0 {
+@@ -5242,8 +5242,8 @@ func syscall_runtime_AfterForkInChild() {
+ }
+ 
+ // pendingPreemptSignals is the number of preemption signals
+-// that have been sent but not received. This is only used on Darwin.
+-// For #41702.
++// that have been sent but not received. This is only used on Darwin
++// and QNX, whose execve fails with EINTR if one arrives. For #41702.
+ var pendingPreemptSignals atomic.Int32
+ 
+ // Called from syscall package before Exec.
+@@ -5253,9 +5253,9 @@ func syscall_runtime_BeforeExec() {
+ 	// Prevent thread creation during exec.
+ 	execLock.lock()
+ 
+-	// On Darwin, wait for all pending preemption signals to
++	// On Darwin and QNX, wait for all pending preemption signals to
+ 	// be received. See issue #41702.
+-	if GOOS == "darwin" || GOOS == "ios" {
++	if GOOS == "darwin" || GOOS == "ios" || GOOS == "qnx" {
+ 		for pendingPreemptSignals.Load() > 0 {
+ 			osyield()
+ 		}
+diff --git a/src/runtime/signal_unix.go b/src/runtime/signal_unix.go
+index f352cb3..4341702 100644
+--- a/src/runtime/signal_unix.go
++++ b/src/runtime/signal_unix.go
+@@ -353,7 +353,7 @@ func doSigPreempt(gp *g, ctxt *sigctxt) {
+ 	gp.m.preemptGen.Add(1)
+ 	gp.m.signalPending.Store(0)
+ 
+-	if GOOS == "darwin" || GOOS == "ios" {
++	if GOOS == "darwin" || GOOS == "ios" || GOOS == "qnx" {
+ 		pendingPreemptSignals.Add(-1)
+ 	}
+ }
+@@ -367,14 +367,14 @@ const preemptMSupported = true
+ // safe-point, it will preempt the goroutine. It always atomically
+ // increments mp.preemptGen after handling a preemption request.
+ func preemptM(mp *m) {
+-	// On Darwin, don't try to preempt threads during exec.
++	// On Darwin and QNX, don't try to preempt threads during exec.
+ 	// Issue #41702.
+-	if GOOS == "darwin" || GOOS == "ios" {
++	if GOOS == "darwin" || GOOS == "ios" || GOOS == "qnx" {
+ 		execLock.rlock()
+ 	}
+ 
+ 	if mp.signalPending.CompareAndSwap(0, 1) {
+-		if GOOS == "darwin" || GOOS == "ios" {
++		if GOOS == "darwin" || GOOS == "ios" || GOOS == "qnx" {
+ 			pendingPreemptSignals.Add(1)
+ 		}
+ 
+@@ -386,7 +386,7 @@ func preemptM(mp *m) {
+ 		signalM(mp, sigPreempt)
+ 	}
+ 
+-	if GOOS == "darwin" || GOOS == "ios" {
++	if GOOS == "darwin" || GOOS == "ios" || GOOS == "qnx" {
+ 		execLock.runlock()
+ 	}
+ }
+@@ -453,7 +453,7 @@ func sigtrampgo(sig uint32, info *siginfo, ctx unsafe.Pointer) {
+ 			// no non-Go signal handler for sigPreempt.
+ 			// The default behavior for sigPreempt is to ignore
+ 			// the signal, so badsignal will be a no-op anyway.
+-			if GOOS == "darwin" || GOOS == "ios" {
++			if GOOS == "darwin" || GOOS == "ios" || GOOS == "qnx" {
+ 				pendingPreemptSignals.Add(-1)
+ 			}
+ 			return
+diff --git a/src/syscall/syscall_qnx.go b/src/syscall/syscall_qnx.go
+index 4fce6e3..c4449d1 100644
+--- a/src/syscall/syscall_qnx.go
++++ b/src/syscall/syscall_qnx.go
+@@ -69,7 +69,19 @@ func syscall9X(fn, a1, a2, a3, a4, a5, a6, a7, a8, a9 uintptr) (r1, r2 uintptr,
+ }
+ 
+ func init() {
+-	execveLibc = execve
++	execveLibc = execveRetrying
++}
++
++// execveRetrying is execve for Exec. QNX's execve is a message to the
++// process manager, and a signal that arrives first makes it return EINTR
++// without replacing the process, so it is retried. The runtime holds back
++// its own preemption signals during exec, as on Darwin (issue #41702).
++func execveRetrying(path *byte, argv **byte, envp **byte) error {
++	for {
++		if err := execve(path, argv, envp); err != EINTR {
++			return err
++		}
++	}
+ }
+ 
+ var dupTrampoline = abi.FuncPCABI0(libc_dup2_trampoline)
+-- 
+2.50.1 (Apple Git-155)
+

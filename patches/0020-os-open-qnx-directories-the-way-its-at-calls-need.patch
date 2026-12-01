@@ -1,0 +1,593 @@
+From 9d066dec2e071e6c6f559c757ebf0dc75219b82b Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 12:01:07 -0500
+Subject: [PATCH 20/23] os: open qnx directories the way its *at calls need
+
+QNX's fdopendir, fchdir and *at calls accept only a directory opened
+with O_DIRECTORY, and such a descriptor follows the directory's name,
+not the directory. Open keeps the plain descriptor, whose identity is
+stable; reading the directory and Chdir reopen it by name (absolute,
+when Open was given a relative one) and use it only if it is the same
+directory. RemoveAll and OpenRoot open with O_DIRECTORY. A listing
+refuses a directory whose name has moved on, instead of stat'ing the
+wrong entries.
+
+Close discards dirinfo again after closing the descriptor, and a first
+read that installs a DIR after Close sees the file closed and frees it,
+so the race no longer leaks a DIR and its descriptors.
+---
+ src/os/dir_qnx.go         | 171 +++++++++++++++++++++++++++++++-------
+ src/os/dir_qnx_test.go    | 168 +++++++++++++++++++++++++++++++++++++
+ src/os/export_qnx_test.go |   7 ++
+ src/os/file_noqnx.go      |  16 ++++
+ src/os/file_posix.go      |   2 +-
+ src/os/file_unix.go       |   8 ++
+ src/os/removeall_at.go    |   8 +-
+ src/os/root_unix.go       |  16 +++-
+ 8 files changed, 363 insertions(+), 33 deletions(-)
+ create mode 100644 src/os/dir_qnx_test.go
+ create mode 100644 src/os/export_qnx_test.go
+ create mode 100644 src/os/file_noqnx.go
+
+diff --git a/src/os/dir_qnx.go b/src/os/dir_qnx.go
+index 0c2f210..611792b 100644
+--- a/src/os/dir_qnx.go
++++ b/src/os/dir_qnx.go
+@@ -17,11 +17,16 @@ import (
+ // QNX cannot read a directory with read(2), so entries come from libc's
+ // _readdir_r on a DIR opened with fdopendir, as on Darwin.
+ 
++// testHookDirOpened, if set, runs after a DIR is opened and before it is
++// installed in the File.
++var testHookDirOpened func(*File)
++
+ // Auxiliary information if the File describes a directory
+ type dirInfo struct {
+ 	mu  sync.Mutex
+-	dir uintptr // Pointer to DIR structure from dirent.h
+-	fd  int     // the DIR's descriptor, opened with O_DIRECTORY
++	dir uintptr        // Pointer to DIR structure from dirent.h
++	fd  int            // the DIR's descriptor, opened with O_DIRECTORY
++	id  syscall.Stat_t // the directory the DIR lists, by device and inode
+ }
+ 
+ func (d *dirInfo) close() {
+@@ -70,9 +75,10 @@ func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEn
+ 		if d != nil {
+ 			break
+ 		}
++		var id *syscall.Stat_t
+ 		dir, call, errno := f.pfd.OpenDir()
+ 		if errno == syscall.ENOTDIR {
+-			dir, call, errno = f.reopenDir()
++			dir, id, call, errno = f.reopenDir()
+ 		}
+ 		if errno != nil {
+ 			return nil, nil, nil, &PathError{Op: call, Path: f.name, Err: errno}
+@@ -83,11 +89,29 @@ func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEn
+ 			return nil, nil, nil, &PathError{Op: "dirfd", Path: f.name, Err: err}
+ 		}
+ 		d = &dirInfo{dir: dir, fd: fd}
+-		if f.dirinfo.CompareAndSwap(nil, d) {
+-			break
++		if id != nil {
++			d.id = *id
++		} else if err := ignoringEINTR(func() error { return syscall.Fstat(fd, &d.id) }); err != nil {
++			closedir(dir)
++			return nil, nil, nil, &PathError{Op: "fstat", Path: f.name, Err: err}
++		}
++		if testHookDirOpened != nil {
++			testHookDirOpened(f)
++		}
++		if !f.dirinfo.CompareAndSwap(nil, d) {
++			// We lost the race: try again.
++			d.close()
++			continue
+ 		}
+-		// We lost the race: try again.
+-		d.close()
++		// Close discards dirinfo again after closing the descriptor, so
++		// either it discards d or the descriptor is seen closed here.
++		if err := f.pfd.RawControl(func(uintptr) {}); err != nil {
++			if f.dirinfo.CompareAndSwap(d, nil) {
++				d.close()
++			}
++			return nil, nil, nil, &PathError{Op: "readdir", Path: f.name, Err: ErrClosed}
++		}
++		break
+ 	}
+ 
+ 	d.mu.Lock()
+@@ -96,6 +120,22 @@ func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEn
+ 		return nil, nil, nil, &PathError{Op: "readdir", Path: f.name, Err: ErrClosed}
+ 	}
+ 
++	// Entries are stat'ed through d.fd, which follows the directory's
++	// name. If the name has moved on to another directory, the stats
++	// would describe that one (or fail as missing): refuse instead,
++	// checking before and after the entries are stat'ed.
++	stale := func() error {
++		if err := sameDir(d.fd, &d.id); err != nil {
++			return &PathError{Op: "readdir", Path: f.name, Err: err}
++		}
++		return nil
++	}
++	if mode != readdirName {
++		if err := stale(); err != nil {
++			return nil, nil, nil, err
++		}
++	}
++
+ 	size := n
+ 	if size <= 0 {
+ 		size = 100
+@@ -151,40 +191,96 @@ func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEn
+ 		runtime.KeepAlive(f)
+ 	}
+ 
++	if mode != readdirName {
++		if err := stale(); err != nil {
++			return nil, dirents, infos, err
++		}
++	}
+ 	if n > 0 && len(names)+len(dirents)+len(infos) == 0 {
+ 		return nil, nil, nil, io.EOF
+ 	}
+ 	return names, dirents, infos, nil
+ }
+ 
+-// reopenDir handles a directory opened without O_DIRECTORY, as Open does:
+-// QNX's fdopendir refuses such a descriptor (ENOTDIR), and neither openat
+-// on it nor iofdinfo recovers the directory reliably. Reopen it by name
+-// with O_DIRECTORY and use that only if it is the same directory. A name
+-// that no longer exists (the directory was renamed or removed, or a File
+-// from NewFile) fails at open; a name that now leads to a different
+-// directory fails with ESTALE. Neither lists some other directory.
+-func (f *File) reopenDir() (uintptr, string, error) {
+-	var want, got syscall.Stat_t
+-	if err := f.pfd.Fstat(&want); err != nil {
+-		return 0, "fstat", err
++// QNX's fdopendir, fchdir and *at calls accept only a directory opened
++// with O_DIRECTORY, which Open does not pass. Such a descriptor is not a
++// handle on the directory but on its pathname: after a rename, fstat,
++// fdopendir, openat and fchdir on it all reach whatever the name leads to
++// now (probes/g3/dirrename.c). So the File keeps the descriptor Open
++// returned, whose identity is stable, and the calls that need O_DIRECTORY
++// reopen the directory by name (absolute, if Open was given a relative
++// one) and use it only while the name still leads to the File's
++// directory. When it does not (the directory was renamed, a File from
++// NewFile), they fail rather than act on another directory. A rename between the check and the call is a
++// race QNX's pathname resolution cannot rule out.
++
++// dirOrigin holds the absolute name of a directory that Open reached by
++// a relative name, so it can be reopened after the working directory
++// changes, as testing.Chdir does with Open(".").
++type dirOrigin struct {
++	name string
++}
++
++func (f *File) noteDirOrigin(flag int) {
++	if flag&syscall.O_ACCMODE != syscall.O_RDONLY || len(f.name) == 0 || IsPathSeparator(f.name[0]) {
++		return
++	}
++	var st syscall.Stat_t
++	if f.pfd.Fstat(&st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
++		return
++	}
++	if wd, err := syscall.Getwd(); err == nil {
++		f.origin.name = joinPath(wd, f.name)
++	}
++}
++
++// openDirFD opens f's directory by name with O_DIRECTORY and checks that
++// it is the directory f refers to, by device and inode, which it returns.
++func (f *File) openDirFD() (fd int, want *syscall.Stat_t, op string, err error) {
++	want = new(syscall.Stat_t)
++	if err := f.pfd.Fstat(want); err != nil {
++		return -1, nil, "fstat", err
+ 	}
+ 	if want.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+-		return 0, "fdopendir", syscall.ENOTDIR
++		return -1, nil, "fdopendir", syscall.ENOTDIR
++	}
++	name := f.name
++	if f.origin.name != "" {
++		name = f.origin.name
+ 	}
+-	fd, err := ignoringEINTR2(func() (int, error) {
+-		return syscall.Open(f.name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
++	fd, err = ignoringEINTR2(func() (int, error) {
++		return syscall.Open(name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+ 	})
+ 	if err != nil {
+-		return 0, "open", err
++		return -1, nil, "open", err
+ 	}
+-	if err := ignoringEINTR(func() error { return syscall.Fstat(fd, &got) }); err != nil {
++	if err := sameDir(fd, want); err != nil {
+ 		syscall.Close(fd)
+-		return 0, "fstat", err
++		return -1, nil, "open", err
++	}
++	return fd, want, "", nil
++}
++
++// sameDir reports ESTALE unless the pathname behind the O_DIRECTORY
++// descriptor fd leads to the directory want describes.
++func sameDir(fd int, want *syscall.Stat_t) error {
++	var got syscall.Stat_t
++	if err := ignoringEINTR(func() error { return syscall.Fstat(fd, &got) }); err != nil {
++		return err
+ 	}
+ 	if got.Dev != want.Dev || got.Ino != want.Ino {
+-		syscall.Close(fd)
+-		return 0, "open", syscall.ESTALE
++		return syscall.ESTALE
++	}
++	return nil
++}
++
++// reopenDir opens a DIR on f's directory when f lacks O_DIRECTORY. The
++// name is checked before and after fdopendir, which opens the directory
++// the name leads to at that moment.
++func (f *File) reopenDir() (uintptr, *syscall.Stat_t, string, error) {
++	fd, want, op, err := f.openDirFD()
++	if err != nil {
++		return 0, nil, op, err
+ 	}
+ 	var dir uintptr
+ 	for {
+@@ -195,9 +291,28 @@ func (f *File) reopenDir() (uintptr, string, error) {
+ 	}
+ 	if err != nil {
+ 		syscall.Close(fd)
+-		return 0, "fdopendir", err
++		return 0, nil, "fdopendir", err
++	}
++	if err := sameDir(fd, want); err != nil {
++		closedir(dir)
++		return 0, nil, "open", err
++	}
++	return dir, want, "", nil
++}
++
++// fchdir changes to f's directory, reopening it with O_DIRECTORY if f
++// was opened without.
++func (f *File) fchdir() error {
++	err := f.pfd.Fchdir()
++	if err != syscall.ENOTDIR {
++		return err
++	}
++	fd, _, _, err := f.openDirFD()
++	if err != nil {
++		return err
+ 	}
+-	return dir, "", nil
++	defer syscall.Close(fd)
++	return ignoringEINTR(func() error { return syscall.Fchdir(fd) })
+ }
+ 
+ // Implemented in syscall/syscall_qnx.go.
+diff --git a/src/os/dir_qnx_test.go b/src/os/dir_qnx_test.go
+new file mode 100644
+index 0000000..1b6b040
+--- /dev/null
++++ b/src/os/dir_qnx_test.go
+@@ -0,0 +1,168 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package os_test
++
++import (
++	"errors"
++	. "os"
++	"syscall"
++	"testing"
++)
++
++func openFDs(t *testing.T) int {
++	t.Helper()
++	n := 0
++	var st syscall.Stat_t
++	for fd := 0; fd < 1024; fd++ {
++		if syscall.Fstat(fd, &st) == nil {
++			n++
++		}
++	}
++	return n
++}
++
++// TestReadDirCloseDuringOpen closes the File between opening its DIR and
++// installing it, the window in which a concurrent Close used to leak the
++// DIR and its descriptors.
++func TestReadDirCloseDuringOpen(t *testing.T) {
++	dir := t.TempDir()
++	if err := WriteFile(dir+"/x", nil, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	before := openFDs(t)
++	for i := 0; i < 20; i++ {
++		f, err := Open(dir)
++		if err != nil {
++			t.Fatal(err)
++		}
++		*TestHookDirOpened = func(f *File) { f.Close() }
++		_, err = f.ReadDir(-1)
++		*TestHookDirOpened = nil
++		if !errors.Is(err, ErrClosed) {
++			t.Fatalf("ReadDir after Close in the open window: got %v, want ErrClosed", err)
++		}
++	}
++	if after := openFDs(t); after != before {
++		t.Fatalf("open descriptors: %d before, %d after", before, after)
++	}
++}
++
++// TestDirectoryFromOpen checks that a directory from Open, which lacks
++// the O_DIRECTORY that QNX's fchdir and *at calls require, still works
++// with Chdir and RemoveAll.
++func TestDirectoryFromOpen(t *testing.T) {
++	dir := t.TempDir()
++	if err := Mkdir(dir+"/sub", 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := WriteFile(dir+"/sub/f", []byte("x"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	t.Chdir(dir)
++	f, err := Open("sub")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.Close()
++	if err := f.Chdir(); err != nil {
++		t.Fatalf("Chdir: %v", err)
++	}
++	if b, err := ReadFile("f"); err != nil || string(b) != "x" {
++		t.Fatalf("after Chdir, ReadFile(f) = %q, %v", b, err)
++	}
++	if err := RemoveAll(dir + "/sub"); err != nil {
++		t.Fatalf("RemoveAll: %v", err)
++	}
++	if _, err := Lstat(dir + "/sub"); !IsNotExist(err) {
++		t.Fatalf("after RemoveAll, Lstat = %v", err)
++	}
++}
++
++// TestChdirRenamedDirectory checks that Chdir on a File whose name now
++// leads to a different directory fails instead of entering that one.
++func TestChdirRenamedDirectory(t *testing.T) {
++	dir := t.TempDir()
++	if err := Mkdir(dir+"/a", 0o700); err != nil {
++		t.Fatal(err)
++	}
++	f, err := Open(dir + "/a")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.Close()
++	if err := Rename(dir+"/a", dir+"/b"); err != nil {
++		t.Fatal(err)
++	}
++	if err := Mkdir(dir+"/a", 0o700); err != nil {
++		t.Fatal(err)
++	}
++	t.Chdir(dir)
++	if err := f.Chdir(); !errors.Is(err, syscall.ESTALE) {
++		t.Fatalf("Chdir after rename: got %v, want ESTALE", err)
++	}
++	if wd, _ := Getwd(); wd == dir+"/a" {
++		t.Fatalf("Chdir entered the impostor directory %s", wd)
++	}
++}
++
++// TestChdirBackWithOpenDot is the pattern testing.Chdir uses: save the
++// working directory with Open("."), move, and return with File.Chdir.
++func TestChdirBackWithOpenDot(t *testing.T) {
++	dir := t.TempDir()
++	t.Chdir(dir)
++	if err := Mkdir("elsewhere", 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := WriteFile("marker", nil, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	here, err := Open(".")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer here.Close()
++	if err := Chdir("elsewhere"); err != nil {
++		t.Fatal(err)
++	}
++	if err := here.Chdir(); err != nil {
++		t.Fatalf("Chdir back: %v", err)
++	}
++	if _, err := Stat("marker"); err != nil {
++		t.Fatalf("not back in the saved directory: %v", err)
++	}
++}
++
++// TestReadDirAfterRename checks that listing with stats refuses a
++// directory whose name now leads elsewhere, instead of stat'ing the
++// entries of the new directory or silently dropping them.
++func TestReadDirAfterRename(t *testing.T) {
++	dir := t.TempDir()
++	if err := Mkdir(dir+"/a", 0o700); err != nil {
++		t.Fatal(err)
++	}
++	for _, name := range []string{"x", "y"} {
++		if err := WriteFile(dir+"/a/"+name, nil, 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	d, err := Open(dir + "/a")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer d.Close()
++	if _, err := d.ReadDir(1); err != nil {
++		t.Fatal(err)
++	}
++	if err := Rename(dir+"/a", dir+"/b"); err != nil {
++		t.Fatal(err)
++	}
++	if err := Mkdir(dir+"/a", 0o700); err != nil {
++		t.Fatal(err)
++	}
++	ents, err := d.ReadDir(-1)
++	if !errors.Is(err, syscall.ESTALE) {
++		t.Fatalf("ReadDir after rename: got %v, %v; want ESTALE", ents, err)
++	}
++}
+diff --git a/src/os/export_qnx_test.go b/src/os/export_qnx_test.go
+new file mode 100644
+index 0000000..041010f
+--- /dev/null
++++ b/src/os/export_qnx_test.go
+@@ -0,0 +1,7 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package os
++
++var TestHookDirOpened = &testHookDirOpened
+diff --git a/src/os/file_noqnx.go b/src/os/file_noqnx.go
+new file mode 100644
+index 0000000..03aae60
+--- /dev/null
++++ b/src/os/file_noqnx.go
+@@ -0,0 +1,16 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build !qnx && (unix || (js && wasm) || wasip1 || windows)
++
++package os
++
++// dirOrigin and noteDirOrigin are needed only on QNX (dir_qnx.go).
++type dirOrigin struct{}
++
++func (f *File) noteDirOrigin(flag int) {}
++
++func (f *File) fchdir() error {
++	return f.pfd.Fchdir()
++}
+diff --git a/src/os/file_posix.go b/src/os/file_posix.go
+index 68904f6..e387739 100644
+--- a/src/os/file_posix.go
++++ b/src/os/file_posix.go
+@@ -205,7 +205,7 @@ func (f *File) Chdir() error {
+ 	if err := f.checkValid("chdir"); err != nil {
+ 		return err
+ 	}
+-	if e := f.pfd.Fchdir(); e != nil {
++	if e := f.fchdir(); e != nil {
+ 		return f.wrapErr("chdir", e)
+ 	}
+ 	return nil
+diff --git a/src/os/file_unix.go b/src/os/file_unix.go
+index 6f9cab7..a529acf 100644
+--- a/src/os/file_unix.go
++++ b/src/os/file_unix.go
+@@ -64,6 +64,7 @@ type file struct {
+ 	stdoutOrErr bool                    // whether this is stdout or stderr
+ 	appendMode  bool                    // whether file is opened for appending
+ 	inRoot      bool                    // whether file is opened in a Root
++	origin      dirOrigin               // where Open found a directory (QNX)
+ }
+ 
+ // fd is the Unix implementation of Fd.
+@@ -278,6 +279,7 @@ func openFileNolog(name string, flag int, perm FileMode) (*File, error) {
+ 
+ 	f := newFile(r, name, kindOpenFile, unix.HasNonblockFlag(flag))
+ 	f.pfd.SysFile = s
++	f.noteDirOrigin(flag)
+ 	return f, nil
+ }
+ 
+@@ -318,6 +320,12 @@ func (file *file) close() error {
+ 		}
+ 		err = &PathError{Op: "close", Path: file.name, Err: e}
+ 	}
++	// A reader may have installed dirinfo after the first Swap. Once the
++	// descriptor is closed, a reader installing it later sees that and
++	// discards it itself (dir_qnx.go), so this second Swap catches the rest.
++	if info := file.dirinfo.Swap(nil); info != nil {
++		info.close()
++	}
+ 
+ 	// no need for a finalizer anymore
+ 	runtime.SetFinalizer(file, nil)
+diff --git a/src/os/removeall_at.go b/src/os/removeall_at.go
+index 9a7cea6..144076a 100644
+--- a/src/os/removeall_at.go
++++ b/src/os/removeall_at.go
+@@ -43,7 +43,13 @@ func removeAll(path string) error {
+ 		// O_WRONLY | O_RDWR flag, which is mapped to FILE_READ_ATTRIBUTES.
+ 		flag = O_WRONLY | O_RDWR
+ 	}
+-	parent, err := OpenFile(parentDir, flag, 0)
++	var parent *File
++	if runtime.GOOS == "qnx" {
++		// QNX's *at calls accept only a directory opened with O_DIRECTORY.
++		parent, err = openDir(parentDir)
++	} else {
++		parent, err = OpenFile(parentDir, flag, 0)
++	}
+ 	if IsNotExist(err) {
+ 		// If parent does not exist, base cannot exist. Fail silently
+ 		return nil
+diff --git a/src/os/root_unix.go b/src/os/root_unix.go
+index 885a835..8218e70 100644
+--- a/src/os/root_unix.go
++++ b/src/os/root_unix.go
+@@ -19,12 +19,21 @@ import (
+ // permitting helper functions to be written portably.
+ type sysfdType = int
+ 
++// rootDirFlag opens a Root's directory. QNX's *at calls accept only a
++// directory opened with O_DIRECTORY; elsewhere, newRoot checks the type.
++var rootDirFlag = func() int {
++	if runtime.GOOS == "qnx" {
++		return syscall.O_DIRECTORY
++	}
++	return 0
++}()
++
+ // openRootNolog is OpenRoot.
+ func openRootNolog(name string) (*Root, error) {
+ 	var fd int
+ 	err := ignoringEINTR(func() error {
+ 		var err error
+-		fd, _, err = open(name, syscall.O_CLOEXEC, 0)
++		fd, _, err = open(name, syscall.O_CLOEXEC|rootDirFlag, 0)
+ 		return err
+ 	})
+ 	if err != nil {
+@@ -64,8 +73,8 @@ func newRoot(fd int, name string) (*Root, error) {
+ func openRootInRoot(r *Root, name string) (*Root, error) {
+ 	fd, err := doInRoot(r, name, nil, func(parent int, name string) (fd int, err error) {
+ 		ignoringEINTR(func() error {
+-			fd, err = unix.Openat(parent, name, syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+-			if isNoFollowErr(err) {
++			fd, err = unix.Openat(parent, name, syscall.O_NOFOLLOW|syscall.O_CLOEXEC|rootDirFlag, 0)
++			if isNoFollowErr(err) || err == syscall.ENOTDIR {
+ 				err = checkSymlink(parent, name, err)
+ 			}
+ 			return err
+@@ -105,6 +114,7 @@ func rootOpenFileNolog(root *Root, name string, flag int, perm FileMode) (*File,
+ 	}
+ 	f := newFile(fd, joinPath(root.Name(), name), kindOpenFile, unix.HasNonblockFlag(flag))
+ 	f.inRoot = true
++	f.noteDirOrigin(flag)
+ 	return f, nil
+ }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,75 @@
+From 353b2524865c6bdd3c5d803f451d29828308870b Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 12:01:07 -0500
+Subject: [PATCH 22/23] net: report qnx interface addresses as other ports do
+
+Return IPv4 addresses in the 16-byte form, keep addresses whose netmask
+the stack shortened to nothing, and bound link addresses by sdl_len.
+---
+ src/net/interface_qnx.go | 25 ++++++++++++++++++++-----
+ 1 file changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/src/net/interface_qnx.go b/src/net/interface_qnx.go
+index 22f14b7..da8986a 100644
+--- a/src/net/interface_qnx.go
++++ b/src/net/interface_qnx.go
+@@ -39,7 +39,7 @@ func interfaceTable(ifindex int) ([]Interface, error) {
+ 			Name:  cString(p.Name),
+ 			Flags: linkFlags(p.Flags),
+ 		}
+-		if n, a := int(sa.Nlen), int(sa.Alen); a > 0 && n+a <= len(sa.Data) {
++		if n, a := int(sa.Nlen), int(sa.Alen); a > 0 && n+a <= len(sa.Data) && int(unsafe.Offsetof(sa.Data))+n+a <= int(sa.Len) {
+ 			ifi.HardwareAddr = make(HardwareAddr, a)
+ 			for i := range ifi.HardwareAddr {
+ 				ifi.HardwareAddr[i] = byte(sa.Data[n+i])
+@@ -98,13 +98,15 @@ func interfaceAddrTable(ifi *Interface) ([]Addr, error) {
+ 		var mask IPMask
+ 		switch p.Addr.Family {
+ 		case syscall.AF_INET:
+-			ip = IP(sockaddrBytes(p.Addr, 4, IPv4len))
+-			if m := sockaddrBytes(p.Netmask, 4, IPv4len); m != nil {
++			if b := sockaddrBytes(p.Addr, 4, IPv4len); b != nil {
++				ip = IPv4(b[0], b[1], b[2], b[3])
++			}
++			if m := maskBytes(p.Netmask, 4, IPv4len); m != nil {
+ 				mask = IPMask(m)
+ 			}
+ 		case syscall.AF_INET6:
+ 			ip = IP(sockaddrBytes(p.Addr, 8, IPv6len))
+-			if m := sockaddrBytes(p.Netmask, 8, IPv6len); m != nil {
++			if m := maskBytes(p.Netmask, 8, IPv6len); m != nil {
+ 				mask = IPMask(m)
+ 			}
+ 			// BSD stacks embed the zone of link-local addresses in
+@@ -123,7 +125,8 @@ func interfaceAddrTable(ifi *Interface) ([]Addr, error) {
+ }
+ 
+ // interfaceMulticastAddrTable returns addresses for a specific
+-// interface. QNX's getifaddrs does not list multicast groups.
++// interface. Multicast group membership is not reported on QNX:
++// getifaddrs does not list groups, and getifmaddrs is not used yet.
+ func interfaceMulticastAddrTable(ifi *Interface) ([]Addr, error) {
+ 	return nil, nil
+ }
+@@ -141,6 +144,18 @@ func sockaddrBytes(sa *syscall.RawSockaddr, off, n int) []byte {
+ 	return b
+ }
+ 
++// maskBytes is sockaddrBytes for a netmask, which BSD stacks shorten to
++// its last nonzero byte, so a /0 mask may be no longer than its header.
++func maskBytes(sa *syscall.RawSockaddr, off, n int) []byte {
++	if sa == nil {
++		return nil
++	}
++	if b := sockaddrBytes(sa, off, n); b != nil {
++		return b
++	}
++	return make([]byte, n)
++}
++
+ func cString(p *byte) string {
+ 	if p == nil {
+ 		return ""
+-- 
+2.50.1 (Apple Git-155)
+
