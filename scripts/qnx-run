@@ -7,5 +7,10 @@ vm="$(cd "$(dirname "$0")/../vm" && pwd)"
 prog=$1
 shift
 name="qnx-run-$(basename "$prog")-$$"
+# Quote each argument for the guest's shell: 'a'\''b' for a'b.
+args=""
+for a in "$@"; do
+	args+=" '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"
+done
 "$vm/ssh.sh" --put "$prog" "/tmp/$name"
-"$vm/ssh.sh" "chmod +x /tmp/$name && /tmp/$name $*; s=\$?; rm -f /tmp/$name; exit \$s"
+"$vm/ssh.sh" "chmod +x /tmp/$name && /tmp/$name$args; s=\$?; rm -f /tmp/$name; exit \$s"

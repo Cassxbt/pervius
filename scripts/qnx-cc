@@ -1,8 +1,13 @@
 #!/bin/bash
-# Runs qcc for aarch64le inside the QNX build container (env/setup-container.sh).
-# The container mounts the repository at the same path, so arguments and the
-# working directory mean the same thing inside and outside.
+# Runs qcc for aarch64le: the host's own qcc when the QNX SDP environment is
+# sourced (qcc on PATH), otherwise inside the QNX build container
+# (env/setup-container.sh). The container mounts the repository at the same
+# path, so arguments and the working directory mean the same thing inside and
+# outside. Set PERVIUS_CONTAINER to force the container.
 set -euo pipefail
+if [ -z "${PERVIUS_CONTAINER:-}" ] && command -v qcc >/dev/null 2>&1; then
+	exec qcc -Vgcc_ntoaarch64le "$@"
+fi
 container="${PERVIUS_CONTAINER:-qnx-build}"
 dir="$PWD"
 docker exec "$container" test -d "$dir" </dev/null || dir=/
