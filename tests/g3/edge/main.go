@@ -89,6 +89,57 @@ func dirs() {
 	err = filepath.Walk(dir, func(string, os.FileInfo, error) error { n++; return nil })
 	check("filepath.Walk", err == nil && n == 21, n, err)
 
+	f, _ = os.Open(dir)
+	first, _ := f.Readdirnames(-1)
+	f.Seek(0, io.SeekStart)
+	again, err := f.Readdirnames(-1)
+	check("Seek(0) then list again", err == nil && len(first) == 20 && len(again) == 20, len(first), len(again), err)
+	f.Close()
+
+	moved := filepath.Join(dir, "renamed")
+	os.Mkdir(filepath.Join(dir, "orig"), 0o700)
+	os.WriteFile(filepath.Join(dir, "orig", "x"), nil, 0o600)
+	f, _ = os.Open(filepath.Join(dir, "orig"))
+	os.Rename(filepath.Join(dir, "orig"), moved)
+	names, err = f.Readdirnames(-1)
+	check("renamed directory is an error, never another listing", err != nil || (len(names) == 1 && names[0] == "x"), names, err)
+	f.Close()
+
+	// The old name now leads to a different, empty directory: it must not be listed.
+	os.Mkdir(filepath.Join(dir, "impostor-src"), 0o700)
+	f, _ = os.Open(filepath.Join(dir, "impostor-src"))
+	os.Rename(filepath.Join(dir, "impostor-src"), filepath.Join(dir, "impostor-moved"))
+	os.Mkdir(filepath.Join(dir, "impostor-src"), 0o700)
+	os.WriteFile(filepath.Join(dir, "impostor-src", "decoy"), nil, 0o600)
+	names, err = f.Readdirnames(-1)
+	check("old name leading to another directory is refused (ESTALE)", errors.Is(err, syscall.ESTALE) || (err == nil && len(names) == 0), names, err)
+	f.Close()
+
+	wd, _ := os.Getwd()
+	os.Chdir(dir)
+	f, _ = os.Open("renamed")
+	os.Chdir("/")
+	names, err = f.Readdirnames(-1)
+	check("relative name after Chdir is an error or the right listing", err != nil || (len(names) == 1 && names[0] == "x"), names, err)
+	f.Close()
+	os.Chdir(wd)
+
+	os.Symlink(moved, filepath.Join(dir, "via-link"))
+	f, _ = os.Open(filepath.Join(dir, "via-link"))
+	names, err = f.Readdirnames(-1)
+	check("directory opened through a symlink", err == nil && len(names) == 1, names, err)
+	f.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		f, _ := os.Open(dir)
+		wg.Add(2)
+		go func() { defer wg.Done(); f.ReadDir(-1) }()
+		go func() { defer wg.Done(); f.Close() }()
+	}
+	wg.Wait()
+	check("concurrent Close during ReadDir does not crash", true)
+
 	for _, d := range []string{"/", "/dev", "/proc/boot"} {
 		names, err := readNames(d)
 		dup := dupes(names)

@@ -1,0 +1,185 @@
+From 1af6cbf05fea5b9c384e57150dc0dbfa9878dca5 Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 03:51:32 -0500
+Subject: [PATCH] os: lock the qnx directory reader and keep the stat hooks
+
+Hold a mutex while reading, as dir_unix.go does, so Close or Seek cannot
+free the DIR, or reuse its descriptor number, under a running read. Stat
+entries through stathook and testlog like lstatat, retry EINTR
+throughout the reopen, and report ESTALE when the name no longer leads to
+the opened directory.
+---
+ src/os/dir_qnx.go | 86 ++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 59 insertions(+), 27 deletions(-)
+
+diff --git a/src/os/dir_qnx.go b/src/os/dir_qnx.go
+index 8537ac8..ab277e4 100644
+--- a/src/os/dir_qnx.go
++++ b/src/os/dir_qnx.go
+@@ -6,8 +6,10 @@ package os
+ 
+ import (
+ 	"internal/syscall/unix"
++	"internal/testlog"
+ 	"io"
+ 	"runtime"
++	"sync"
+ 	"syscall"
+ 	"unsafe"
+ )
+@@ -17,30 +19,43 @@ import (
+ 
+ // Auxiliary information if the File describes a directory
+ type dirInfo struct {
++	mu  sync.Mutex
+ 	dir uintptr // Pointer to DIR structure from dirent.h
+ 	fd  int     // the DIR's descriptor, opened with O_DIRECTORY
+ }
+ 
+-// lstat stats an entry relative to the DIR's own descriptor. The File's
+-// descriptor may lack O_DIRECTORY, which QNX's *at calls require.
+-func (d *dirInfo) lstat(name string) (*fileStat, error) {
+-	fs := &fileStat{name: name}
+-	err := ignoringEINTR(func() error {
+-		return unix.Fstatat(d.fd, name, &fs.sys, unix.AT_SYMLINK_NOFOLLOW)
+-	})
+-	if err != nil {
+-		return nil, err
+-	}
+-	fillFileStatFromSys(fs, name)
+-	return fs, nil
+-}
+-
+ func (d *dirInfo) close() {
++	d.mu.Lock()
++	defer d.mu.Unlock()
+ 	if d.dir == 0 {
+ 		return
+ 	}
+ 	closedir(d.dir)
+ 	d.dir = 0
++	d.fd = -1
++}
++
++// lstatEntry stats a directory entry like f.lstatat, but relative to the
++// DIR's own descriptor: the File's descriptor may lack O_DIRECTORY, which
++// QNX's *at calls require. The caller holds d.mu.
++func (f *File) lstatEntry(d *dirInfo, name string) (FileInfo, error) {
++	if stathook != nil {
++		fi, err := stathook(f, name)
++		if fi != nil || err != nil {
++			return fi, err
++		}
++	}
++	if log := testlog.Logger(); log != nil {
++		log.Stat(joinPath(f.Name(), name))
++	}
++	var fs fileStat
++	if err := ignoringEINTR(func() error {
++		return unix.Fstatat(d.fd, name, &fs.sys, unix.AT_SYMLINK_NOFOLLOW)
++	}); err != nil {
++		return nil, f.wrapErr("fstatat", err)
++	}
++	fillFileStatFromSys(&fs, name)
++	return &fs, nil
+ }
+ 
+ // direntBuf holds one struct dirent: its name is a flexible array, so the
+@@ -75,6 +90,12 @@ func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEn
+ 		d.close()
+ 	}
+ 
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if d.dir == 0 {
++		return nil, nil, nil, &PathError{Op: "readdir", Path: f.name, Err: ErrClosed}
++	}
++
+ 	size := n
+ 	if size <= 0 {
+ 		size = 100
+@@ -98,32 +119,32 @@ func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEn
+ 		if namelen < 0 || namelen > syscall.NAME_MAX {
+ 			return names, dirents, infos, &PathError{Op: "readdir", Path: f.name, Err: syscall.EINVAL}
+ 		}
+-		name := unsafe.Slice((*byte)(unsafe.Pointer(&entptr.Name[0])), namelen)
++		raw := unsafe.Slice((*byte)(unsafe.Pointer(&entptr.Name[0])), namelen)
+ 		// Check for useless names before allocating a string.
+-		if string(name) == "." || string(name) == ".." {
++		if string(raw) == "." || string(raw) == ".." {
+ 			continue
+ 		}
++		name := string(raw)
+ 		if mode == readdirName {
+-			names = append(names, string(name))
++			names = append(names, name)
+ 			continue
+ 		}
+ 		// QNX's struct dirent has no type, so every entry is stat'ed here,
+ 		// once, and the result serves both its type and its FileInfo.
+-		info, err := d.lstat(string(name))
++		info, err := f.lstatEntry(d, name)
+ 		if IsNotExist(err) {
+ 			// File disappeared between readdir and stat.
+ 			// Treat as if it didn't exist.
+ 			continue
+ 		}
+ 		if err != nil {
+-			err = &PathError{Op: "fstatat", Path: f.name + "/" + string(name), Err: err}
+ 			if mode == readdirDirEntry {
+ 				return nil, dirents, nil, err
+ 			}
+ 			return nil, nil, infos, err
+ 		}
+ 		if mode == readdirDirEntry {
+-			dirents = append(dirents, &unixDirent{parent: f.name, name: string(name), typ: info.Mode().Type(), info: info})
++			dirents = append(dirents, &unixDirent{parent: f.name, name: name, typ: info.Mode().Type(), info: info})
+ 		} else {
+ 			infos = append(infos, info)
+ 		}
+@@ -139,10 +160,13 @@ func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEn
+ // reopenDir handles a directory opened without O_DIRECTORY, as Open does:
+ // QNX's fdopendir refuses such a descriptor (ENOTDIR), and neither openat
+ // on it nor iofdinfo recovers the directory reliably. Reopen it by name
+-// with O_DIRECTORY and use that only if it is the same directory.
++// with O_DIRECTORY and use that only if it is the same directory. A name
++// that no longer leads there (the directory was renamed, a relative name
++// after Chdir, or a File from NewFile) fails with ESTALE rather than list
++// some other directory.
+ func (f *File) reopenDir() (uintptr, string, error) {
+ 	var want, got syscall.Stat_t
+-	if err := ignoringEINTR(func() error { return syscall.Fstat(f.pfd.Sysfd, &want) }); err != nil {
++	if err := f.pfd.Fstat(&want); err != nil {
+ 		return 0, "fstat", err
+ 	}
+ 	if want.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+@@ -154,13 +178,21 @@ func (f *File) reopenDir() (uintptr, string, error) {
+ 	if err != nil {
+ 		return 0, "open", err
+ 	}
+-	if err := syscall.Fstat(fd, &got); err != nil || got.Dev != want.Dev || got.Ino != want.Ino {
++	if err := ignoringEINTR(func() error { return syscall.Fstat(fd, &got) }); err != nil {
+ 		syscall.Close(fd)
+-		// The name no longer leads to this directory (renamed, or a
+-		// relative name after a change of working directory).
+-		return 0, "fdopendir", syscall.ENOTDIR
++		return 0, "fstat", err
++	}
++	if got.Dev != want.Dev || got.Ino != want.Ino {
++		syscall.Close(fd)
++		return 0, "open", syscall.ESTALE
++	}
++	var dir uintptr
++	for {
++		dir, err = fdopendir(fd)
++		if err != syscall.EINTR {
++			break
++		}
+ 	}
+-	dir, err := fdopendir(fd)
+ 	if err != nil {
+ 		syscall.Close(fd)
+ 		return 0, "fdopendir", err
+-- 
+2.50.1 (Apple Git-155)
+
