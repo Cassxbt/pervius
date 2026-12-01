@@ -1,0 +1,13 @@
+# Upstream Go checkout created by scripts/fetch-go.sh
+/go/
+
+# QEMU images, keys and guest state
+/vm/aarch64/
+/vm/known_hosts
+
+# Build outputs, linker work files and run logs
+/.tmp/
+*.log
+*-qnx.txt
+result*.txt
+/tests/**/bin/
