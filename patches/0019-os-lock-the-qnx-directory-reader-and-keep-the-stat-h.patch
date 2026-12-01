@@ -1,4 +1,4 @@
-From 1af6cbf05fea5b9c384e57150dc0dbfa9878dca5 Mon Sep 17 00:00:00 2001
+From d91a6551effb0ec18be9fa5b376b3f83b1cfdb37 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 03:51:32 -0500
 Subject: [PATCH] os: lock the qnx directory reader and keep the stat hooks
@@ -13,7 +13,7 @@ the opened directory.
  1 file changed, 59 insertions(+), 27 deletions(-)
 
 diff --git a/src/os/dir_qnx.go b/src/os/dir_qnx.go
-index 8537ac8..ab277e4 100644
+index 8537ac8..0c2f210 100644
 --- a/src/os/dir_qnx.go
 +++ b/src/os/dir_qnx.go
 @@ -6,8 +6,10 @@ package os
@@ -143,9 +143,9 @@ index 8537ac8..ab277e4 100644
  // on it nor iofdinfo recovers the directory reliably. Reopen it by name
 -// with O_DIRECTORY and use that only if it is the same directory.
 +// with O_DIRECTORY and use that only if it is the same directory. A name
-+// that no longer leads there (the directory was renamed, a relative name
-+// after Chdir, or a File from NewFile) fails with ESTALE rather than list
-+// some other directory.
++// that no longer exists (the directory was renamed or removed, or a File
++// from NewFile) fails at open; a name that now leads to a different
++// directory fails with ESTALE. Neither lists some other directory.
  func (f *File) reopenDir() (uintptr, string, error) {
  	var want, got syscall.Stat_t
 -	if err := ignoringEINTR(func() error { return syscall.Fstat(f.pfd.Sysfd, &want) }); err != nil {

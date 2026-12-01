@@ -130,15 +130,34 @@ func dirs() {
 	check("directory opened through a symlink", err == nil && len(names) == 1, names, err)
 	f.Close()
 
+	// Racing Close with ReadDir may end the listing early, but every name
+	// returned must be a real entry of this directory.
+	real := map[string]bool{}
+	all, _ := os.ReadDir(dir)
+	for _, e := range all {
+		real[e.Name()] = true
+	}
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	bad := ""
 	for i := 0; i < 20; i++ {
 		f, _ := os.Open(dir)
 		wg.Add(2)
-		go func() { defer wg.Done(); f.ReadDir(-1) }()
+		go func() {
+			defer wg.Done()
+			ents, _ := f.ReadDir(-1)
+			for _, e := range ents {
+				if !real[e.Name()] {
+					mu.Lock()
+					bad = e.Name()
+					mu.Unlock()
+				}
+			}
+		}()
 		go func() { defer wg.Done(); f.Close() }()
 	}
 	wg.Wait()
-	check("concurrent Close during ReadDir does not crash", true)
+	check("concurrent Close during ReadDir returns only real entries", bad == "", bad)
 
 	for _, d := range []string{"/", "/dev", "/proc/boot"} {
 		names, err := readNames(d)
