@@ -2,12 +2,15 @@
 
 Go for QNX 8.0. Pervius adds `GOOS=qnx` to the Go toolchain so Go programs build for QNX 8.0 on 64-bit ARM and run on its microkernel.
 
-> Work in progress. The Go runtime runs on QNX 8.0 (aarch64, QEMU). The standard library above the runtime (`syscall`, `os`, `net`, `time`) is being ported now.
+> Work in progress, tested on QNX 8.0 for aarch64 in QEMU.
+> - **Runtime and standard library run on QNX:** files, directories, processes, signals, time, TCP and HTTP.
+> - **Real application:** [Mochi MQTT](https://github.com/mochi-mqtt/server) builds and runs on QNX with no changes to its source.
+> - **Next:** Go access to QNX message passing.
 
 ## How it works
 
 - **Patches** (`patches/`) apply to upstream Go 1.26.4 (https://go.googlesource.com/go, tag `go1.26.4`). This repository holds only our changes, never a copy of Go's history.
-- **Runtime**: reaches QNX through its C library (`libc.so.6`), as Go does on OpenBSD and macOS.
+- **Runtime and `syscall`**: reach QNX through its C library (`libc.so.6`) and `libsocket.so.4`, as Go does on OpenBSD and macOS. Constants and structure layouts are generated from QNX's headers, as for every Go port.
   - Threads are POSIX threads; goroutines park on POSIX semaphores.
   - The network poller uses `poll(2)`.
   - Profiling uses per-thread CPU-time timers.
@@ -27,7 +30,11 @@ scripts/fetch-go.sh          # clone Go 1.26.4, apply the patches, build the too
 scripts/pervius build ./...  # build a Go program for QNX 8.0 aarch64
 ```
 
-`vm/` boots a QEMU image made with QNX's `mkqnximage`. `tests/g2/check-all.sh` runs the runtime test suite on the guest.
+`vm/` boots a QEMU image made with QNX's `mkqnximage`. Tests:
+- `tests/g2/check-all.sh` runs the runtime suite on the guest.
+- `tests/g3` checks `syscall`, the standard library, and an MQTT round trip.
+
+QNX images ship no CA bundle. Programs that verify TLS certificates need `SSL_CERT_FILE` or `SSL_CERT_DIR`.
 
 ## Layout
 
