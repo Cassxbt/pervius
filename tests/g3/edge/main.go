@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -43,8 +44,17 @@ func check(name string, ok bool, detail ...any) {
 	fmt.Println("FAIL", name, fmt.Sprint(detail...))
 }
 
+// cleanup removes a test directory and fails the run if anything is left.
+func cleanup(dir string) {
+	err := os.RemoveAll(dir)
+	_, serr := os.Lstat(dir)
+	check("RemoveAll removes "+strings.TrimRight(filepath.Base(dir), "0123456789"), err == nil && os.IsNotExist(serr), err, serr)
+}
+
 func main() {
 	dirs()
+	dirDescriptors()
+	readDirCloseLeak()
 	randomness()
 	tlsHandshake()
 	cloexec()
@@ -64,7 +74,7 @@ func main() {
 
 func dirs() {
 	dir, _ := os.MkdirTemp("", "pervius-edge-")
-	defer os.RemoveAll(dir)
+	defer cleanup(dir)
 	for i := 0; i < 20; i++ {
 		os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%02d.txt", i)), nil, 0o600)
 	}
@@ -367,9 +377,14 @@ func concurrency() {
 func resets() {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	defer ln.Close()
+	// Reset only after Accept: a connection reset while still queued is
+	// dropped from the listen queue on BSD-derived stacks, QNX's included,
+	// and Accept would wait forever.
 	got := make(chan error, 1)
+	accepted := make(chan bool)
 	go func() {
 		c, err := ln.Accept()
+		close(accepted)
 		if err != nil {
 			got <- err
 			return
@@ -383,6 +398,7 @@ func resets() {
 		got <- werr
 	}()
 	c, _ := net.Dial("tcp", ln.Addr().String())
+	<-accepted
 	c.(*net.TCPConn).SetLinger(0)
 	c.Close() // sends RST
 	err := <-got
@@ -458,7 +474,7 @@ func ipv6() {
 
 func unixRights() {
 	dir, _ := os.MkdirTemp("", "pervius-unix-")
-	defer os.RemoveAll(dir)
+	defer cleanup(dir)
 	path := filepath.Join(dir, "s")
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
@@ -502,4 +518,117 @@ func unixRights() {
 		check("received descriptor is close-on-exec", fl&syscall.FD_CLOEXEC != 0, fl)
 		g.Close()
 	}
+}
+
+// dirDescriptors checks the calls QNX allows only on a descriptor opened
+// with O_DIRECTORY, through directories that Open and Root opened.
+func dirDescriptors() {
+	dir, _ := os.MkdirTemp("", "pervius-dirfd-")
+	defer cleanup(dir)
+	outside, _ := os.MkdirTemp("", "pervius-outside-")
+	defer cleanup(outside)
+	os.WriteFile(filepath.Join(outside, "keep"), []byte("keep"), 0o600)
+
+	tree := filepath.Join(dir, "tree")
+	os.MkdirAll(filepath.Join(tree, "a", "b", "c"), 0o700)
+	os.WriteFile(filepath.Join(tree, "a", "b", "c", "f"), []byte("deep"), 0o600)
+	os.Symlink(outside, filepath.Join(tree, "a", "link"))
+	os.Symlink(filepath.Join(outside, "keep"), filepath.Join(tree, "a", "b", "filelink"))
+	err := os.RemoveAll(tree)
+	_, serr := os.Lstat(tree)
+	b, kerr := os.ReadFile(filepath.Join(outside, "keep"))
+	check("RemoveAll deletes a nested tree, not symlink targets outside it", err == nil && os.IsNotExist(serr) && kerr == nil && string(b) == "keep", err, serr, kerr)
+
+	os.MkdirAll(filepath.Join(dir, "r", "sub"), 0o700)
+	os.WriteFile(filepath.Join(dir, "r", "sub", "f"), []byte("rooted"), 0o600)
+	os.Symlink(outside, filepath.Join(dir, "r", "escape"))
+	root, err := os.OpenRoot(filepath.Join(dir, "r"))
+	if err != nil {
+		check("OpenRoot", false, err)
+		return
+	}
+	defer root.Close()
+	b, err = root.ReadFile("sub/f")
+	check("Root.ReadFile through a subdirectory", err == nil && string(b) == "rooted", err)
+	sub, err := root.OpenRoot("sub")
+	if err == nil {
+		b, err = sub.ReadFile("f")
+		sub.Close()
+	}
+	check("Root.OpenRoot then ReadFile", err == nil && string(b) == "rooted", err)
+	os.Symlink("sub", filepath.Join(dir, "r", "inlink"))
+	sub, err = root.OpenRoot("inlink")
+	if err == nil {
+		b, err = sub.ReadFile("f")
+		sub.Close()
+	}
+	check("Root.OpenRoot through a symlink inside the root", err == nil && string(b) == "rooted", err)
+	_, err = root.ReadFile("escape/keep")
+	check("Root refuses a symlink that leaves it", err != nil, err)
+	_, err = root.ReadFile("../r/sub/f")
+	check("Root refuses ..", err != nil, err)
+	rf, err := root.Open("sub")
+	if err == nil {
+		var ents []os.DirEntry
+		ents, err = rf.ReadDir(-1)
+		rf.Close()
+		check("Root.Open of a directory lists it", err == nil && len(ents) == 1 && ents[0].Name() == "f", ents, err)
+	} else {
+		check("Root.Open of a directory", false, err)
+	}
+
+	wd, _ := os.Getwd()
+	f, _ := os.Open(filepath.Join(dir, "r", "sub"))
+	err = f.Chdir()
+	b, rerr := os.ReadFile("f")
+	f.Close()
+	os.Chdir(wd)
+	check("File.Chdir on a directory from Open", err == nil && rerr == nil && string(b) == "rooted", err, rerr)
+}
+
+func openFDs() int {
+	n := 0
+	var st syscall.Stat_t
+	for fd := 0; fd < 2048; fd++ {
+		if syscall.Fstat(fd, &st) == nil {
+			n++
+		}
+	}
+	return n
+}
+
+// readDirCloseLeak races a first directory read with Close and counts
+// descriptors afterwards: a DIR installed after Close would leak two.
+func readDirCloseLeak() {
+	dir, _ := os.MkdirTemp("", "pervius-leak-")
+	defer cleanup(dir)
+	for i := 0; i < 30; i++ {
+		os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), nil, 0o600)
+	}
+	race := func(open func() *os.File, n int) int {
+		runtime.GC()
+		before := openFDs()
+		keep := make([]*os.File, 0, n)
+		for i := 0; i < n; i++ {
+			f := open()
+			keep = append(keep, f)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); f.Readdirnames(1) }()
+			go func() { defer wg.Done(); f.Close() }()
+			wg.Wait()
+		}
+		runtime.GC()
+		runtime.GC()
+		after := openFDs()
+		runtime.KeepAlive(keep)
+		return after - before
+	}
+	leaked := race(func() *os.File { f, _ := os.Open(dir); return f }, 3000)
+	check("3000 first-read/Close races on Open leak no descriptor", leaked == 0, leaked)
+	leaked = race(func() *os.File {
+		fd, _ := syscall.Open(dir, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		return os.NewFile(uintptr(fd), dir)
+	}, 1000)
+	check("1000 first-read/Close races on NewFile (reopen path) leak no descriptor", leaked == 0, leaked)
 }

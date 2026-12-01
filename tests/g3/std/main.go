@@ -30,6 +30,13 @@ func check(name string, ok bool, detail ...any) {
 	fmt.Println("FAIL", name, fmt.Sprint(detail...))
 }
 
+// cleanup removes a test directory and fails the run if anything is left.
+func cleanup(dir string) {
+	err := os.RemoveAll(dir)
+	_, serr := os.Lstat(dir)
+	check("RemoveAll removes "+strings.TrimRight(filepath.Base(dir), "0123456789"), err == nil && os.IsNotExist(serr), err, serr)
+}
+
 func main() {
 	files()
 	directories()
@@ -50,7 +57,7 @@ func main() {
 func files() {
 	dir, err := os.MkdirTemp("", "pervius-std-")
 	check("MkdirTemp", err == nil, err)
-	defer os.RemoveAll(dir)
+	defer cleanup(dir)
 
 	p := filepath.Join(dir, "a.txt")
 	err = os.WriteFile(p, []byte("hello from Go on QNX\n"), 0o640)
@@ -92,7 +99,7 @@ func files() {
 
 func directories() {
 	dir, _ := os.MkdirTemp("", "pervius-dir-")
-	defer os.RemoveAll(dir)
+	defer cleanup(dir)
 	want := map[string]bool{}
 	for i := 0; i < 150; i++ { // more than one readdir batch
 		name := fmt.Sprintf("entry-%03d-%s", i, strings.Repeat("x", i%40))
