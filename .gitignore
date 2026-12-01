@@ -11,3 +11,4 @@
 *-qnx.txt
 result*.txt
 /tests/**/bin/
+/tests/upstream/out/
