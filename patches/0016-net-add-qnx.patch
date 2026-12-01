@@ -1,0 +1,258 @@
+From 360fd8cac2cd41d34aa8763fb0fa397e9376ebc7 Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 03:18:50 -0500
+Subject: [PATCH 16/17] net: add qnx
+
+Interfaces and addresses come from getifaddrs. Socket options follow
+FreeBSD, whose stack QNX's io-sock derives from.
+---
+ src/net/interface_qnx.go            | 153 ++++++++++++++++++++++++++++
+ src/net/sock_cloexec.go             |   2 +-
+ src/net/sock_stub.go                |   2 +-
+ src/net/sockopt_bsd.go              |   2 +-
+ src/net/sockoptip4_bsdvar.go        |   2 +-
+ src/net/tcpsockopt_unix.go          |   2 +-
+ src/net/unixsock_readmsg_cloexec.go |   2 +-
+ 7 files changed, 159 insertions(+), 6 deletions(-)
+ create mode 100644 src/net/interface_qnx.go
+
+diff --git a/src/net/interface_qnx.go b/src/net/interface_qnx.go
+new file mode 100644
+index 0000000..22f14b7
+--- /dev/null
++++ b/src/net/interface_qnx.go
+@@ -0,0 +1,153 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package net
++
++import (
++	"internal/syscall/unix"
++	"os"
++	"syscall"
++	"unsafe"
++)
++
++// QNX lists interfaces and their addresses with getifaddrs, in the BSD form:
++// AF_LINK entries describe interfaces, AF_INET and AF_INET6 entries their
++// addresses.
++
++// If the ifindex is zero, interfaceTable returns mappings of all
++// network interfaces. Otherwise it returns a mapping of a specific
++// interface.
++func interfaceTable(ifindex int) ([]Interface, error) {
++	head, err := unix.Getifaddrs()
++	if err != nil {
++		return nil, os.NewSyscallError("getifaddrs", err)
++	}
++	defer unix.Freeifaddrs(head)
++
++	var ift []Interface
++	for p := head; p != nil; p = p.Next {
++		if p.Addr == nil || p.Addr.Family != syscall.AF_LINK {
++			continue
++		}
++		sa := (*syscall.RawSockaddrDatalink)(unsafe.Pointer(p.Addr))
++		if ifindex != 0 && int(sa.Index) != ifindex {
++			continue
++		}
++		ifi := Interface{
++			Index: int(sa.Index),
++			Name:  cString(p.Name),
++			Flags: linkFlags(p.Flags),
++		}
++		if n, a := int(sa.Nlen), int(sa.Alen); a > 0 && n+a <= len(sa.Data) {
++			ifi.HardwareAddr = make(HardwareAddr, a)
++			for i := range ifi.HardwareAddr {
++				ifi.HardwareAddr[i] = byte(sa.Data[n+i])
++			}
++		}
++		if p.Data != nil {
++			ifi.MTU = int(*(*uint32)(unsafe.Add(p.Data, unix.IfDataMTUOffset)))
++		}
++		ift = append(ift, ifi)
++		if ifindex != 0 {
++			break
++		}
++	}
++	return ift, nil
++}
++
++func linkFlags(rawFlags uint32) Flags {
++	var f Flags
++	if rawFlags&syscall.IFF_UP != 0 {
++		f |= FlagUp
++	}
++	if rawFlags&syscall.IFF_RUNNING != 0 {
++		f |= FlagRunning
++	}
++	if rawFlags&syscall.IFF_BROADCAST != 0 {
++		f |= FlagBroadcast
++	}
++	if rawFlags&syscall.IFF_LOOPBACK != 0 {
++		f |= FlagLoopback
++	}
++	if rawFlags&syscall.IFF_POINTOPOINT != 0 {
++		f |= FlagPointToPoint
++	}
++	if rawFlags&syscall.IFF_MULTICAST != 0 {
++		f |= FlagMulticast
++	}
++	return f
++}
++
++// If the ifi is nil, interfaceAddrTable returns addresses for all
++// network interfaces. Otherwise it returns addresses for a specific
++// interface.
++func interfaceAddrTable(ifi *Interface) ([]Addr, error) {
++	head, err := unix.Getifaddrs()
++	if err != nil {
++		return nil, os.NewSyscallError("getifaddrs", err)
++	}
++	defer unix.Freeifaddrs(head)
++
++	var ifat []Addr
++	for p := head; p != nil; p = p.Next {
++		if p.Addr == nil || ifi != nil && cString(p.Name) != ifi.Name {
++			continue
++		}
++		var ip IP
++		var mask IPMask
++		switch p.Addr.Family {
++		case syscall.AF_INET:
++			ip = IP(sockaddrBytes(p.Addr, 4, IPv4len))
++			if m := sockaddrBytes(p.Netmask, 4, IPv4len); m != nil {
++				mask = IPMask(m)
++			}
++		case syscall.AF_INET6:
++			ip = IP(sockaddrBytes(p.Addr, 8, IPv6len))
++			if m := sockaddrBytes(p.Netmask, 8, IPv6len); m != nil {
++				mask = IPMask(m)
++			}
++			// BSD stacks embed the zone of link-local addresses in
++			// bytes 2 and 3; the zone belongs in the interface instead.
++			if ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
++				ip[2], ip[3] = 0, 0
++			}
++		default:
++			continue
++		}
++		if ip != nil && mask != nil {
++			ifat = append(ifat, &IPNet{IP: ip, Mask: mask})
++		}
++	}
++	return ifat, nil
++}
++
++// interfaceMulticastAddrTable returns addresses for a specific
++// interface. QNX's getifaddrs does not list multicast groups.
++func interfaceMulticastAddrTable(ifi *Interface) ([]Addr, error) {
++	return nil, nil
++}
++
++// sockaddrBytes copies n bytes at offset off of a socket address, within the
++// length the address declares (a netmask may be shorter than its struct;
++// missing bytes are zero). It returns nil if sa is nil or holds no bytes.
++func sockaddrBytes(sa *syscall.RawSockaddr, off, n int) []byte {
++	if sa == nil || int(sa.Len) <= off {
++		return nil
++	}
++	b := make([]byte, n)
++	avail := min(int(sa.Len)-off, n)
++	copy(b, unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(sa), off)), avail))
++	return b
++}
++
++func cString(p *byte) string {
++	if p == nil {
++		return ""
++	}
++	n := 0
++	for *(*byte)(unsafe.Add(unsafe.Pointer(p), n)) != 0 {
++		n++
++	}
++	return string(unsafe.Slice(p, n))
++}
+diff --git a/src/net/sock_cloexec.go b/src/net/sock_cloexec.go
+index 043522f..84285b6 100644
+--- a/src/net/sock_cloexec.go
++++ b/src/net/sock_cloexec.go
+@@ -5,7 +5,7 @@
+ // This file implements sysSocket for platforms that provide a fast path for
+ // setting SetNonblock and CloseOnExec.
+ 
+-//go:build dragonfly || freebsd || linux || netbsd || openbsd
++//go:build dragonfly || freebsd || linux || netbsd || openbsd || qnx
+ 
+ package net
+ 
+diff --git a/src/net/sock_stub.go b/src/net/sock_stub.go
+index fd86fa9..0a10354 100644
+--- a/src/net/sock_stub.go
++++ b/src/net/sock_stub.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || js || solaris || wasip1
++//go:build aix || js || qnx || solaris || wasip1
+ 
+ package net
+ 
+diff --git a/src/net/sockopt_bsd.go b/src/net/sockopt_bsd.go
+index ff99811..368114d 100644
+--- a/src/net/sockopt_bsd.go
++++ b/src/net/sockopt_bsd.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build darwin || dragonfly || freebsd || netbsd || openbsd
++//go:build darwin || dragonfly || freebsd || netbsd || openbsd || qnx
+ 
+ package net
+ 
+diff --git a/src/net/sockoptip4_bsdvar.go b/src/net/sockoptip4_bsdvar.go
+index 3e9ba1e..ea74b5c 100644
+--- a/src/net/sockoptip4_bsdvar.go
++++ b/src/net/sockoptip4_bsdvar.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || dragonfly || freebsd || netbsd || openbsd || solaris
++//go:build aix || darwin || dragonfly || freebsd || netbsd || openbsd || qnx || solaris
+ 
+ package net
+ 
+diff --git a/src/net/tcpsockopt_unix.go b/src/net/tcpsockopt_unix.go
+index 1f76178..0fc2a3e 100644
+--- a/src/net/tcpsockopt_unix.go
++++ b/src/net/tcpsockopt_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || dragonfly || freebsd || illumos || linux || netbsd
++//go:build aix || dragonfly || freebsd || illumos || linux || netbsd || qnx
+ 
+ package net
+ 
+diff --git a/src/net/unixsock_readmsg_cloexec.go b/src/net/unixsock_readmsg_cloexec.go
+index fa4fd7d..6e43530 100644
+--- a/src/net/unixsock_readmsg_cloexec.go
++++ b/src/net/unixsock_readmsg_cloexec.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || freebsd || solaris
++//go:build aix || darwin || freebsd || qnx || solaris
+ 
+ package net
+ 
+-- 
+2.50.1 (Apple Git-155)
+

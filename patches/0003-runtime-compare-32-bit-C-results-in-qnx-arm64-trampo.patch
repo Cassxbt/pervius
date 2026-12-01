@@ -1,7 +1,7 @@
 From cde5aee768543f0dcba1177bcea43f7f5bef7f2a Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:40:43 -0500
-Subject: [PATCH 3/9] runtime: compare 32-bit C results in qnx/arm64
+Subject: [PATCH 03/17] runtime: compare 32-bit C results in qnx/arm64
  trampolines
 
 AAPCS64 returns a C int in W0 and leaves the upper half of X0

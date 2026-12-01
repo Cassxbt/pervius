@@ -1,0 +1,65 @@
+From bf73076e1b8a79e73ed39019f52bf8589444f1da Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 03:18:50 -0500
+Subject: [PATCH 10/17] cmd/link: link the libraries qnx dynamic imports name
+
+QNX keeps sockets and getifaddrs in libsocket, not libc, and the host
+linker only links libraries it is told about. Pass -l for each library a
+reachable dynamic import names, and resolve symbols at load time so a
+child of a multithreaded fork never enters the dynamic linker.
+---
+ src/cmd/link/internal/ld/lib.go | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/src/cmd/link/internal/ld/lib.go b/src/cmd/link/internal/ld/lib.go
+index 07ccded..c495e4e 100644
+--- a/src/cmd/link/internal/ld/lib.go
++++ b/src/cmd/link/internal/ld/lib.go
+@@ -1937,6 +1937,13 @@ func (ctxt *Link) hostlink() {
+ 		argv = append(argv, p)
+ 		checkStatic(p)
+ 	}
++	if ctxt.HeadType == objabi.Hqnx {
++		argv = append(argv, qnxDynlibFlags(ctxt)...)
++		// Resolve every libc symbol at load time: a child of a
++		// multithreaded fork must not enter the dynamic linker, which
++		// could need a lock held by a thread that no longer exists.
++		argv = append(argv, "-Wl,-z,now")
++	}
+ 
+ 	// When building a program with the default -buildmode=exe the
+ 	// gc compiler generates code requires DT_TEXTREL in a
+@@ -2287,6 +2294,30 @@ func trimLinkerArgv(argv []string) []string {
+ 	return flags
+ }
+ 
++// qnxDynlibFlags returns -l flags for the shared libraries that reachable
++// dynamic imports come from. QNX keeps sockets in libsocket rather than
++// libc, and the host linker only links the libraries it is told about.
++// libc itself is always linked by qcc.
++func qnxDynlibFlags(ctxt *Link) []string {
++	l := ctxt.loader
++	seen := map[string]bool{}
++	var flags []string
++	for s := loader.Sym(1); s < loader.Sym(l.NSym()); s++ {
++		if l.SymType(s) != sym.SDYNIMPORT || !l.AttrReachable(s) {
++			continue
++		}
++		name, _, _ := strings.Cut(l.SymDynimplib(s), ".so")
++		name = strings.TrimPrefix(name, "lib")
++		if name == "" || name == "c" || seen[name] {
++			continue
++		}
++		seen[name] = true
++		flags = append(flags, "-l"+name)
++	}
++	slices.Sort(flags)
++	return flags
++}
++
+ // hostlinkArchArgs returns arguments to pass to the external linker
+ // based on the architecture.
+ func hostlinkArchArgs(arch *sys.Arch) []string {
+-- 
+2.50.1 (Apple Git-155)
+

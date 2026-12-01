@@ -1,7 +1,7 @@
 From ee2a4fcfcf32bcb72786520de75be933969373ab Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:40:43 -0500
-Subject: [PATCH 6/9] runtime: profile qnx/arm64 with per-thread CPU-time
+Subject: [PATCH 06/17] runtime: profile qnx/arm64 with per-thread CPU-time
  timers
 
 QNX 8 rejects setitimer(ITIMER_PROF) with EINVAL, so CPU profiles had

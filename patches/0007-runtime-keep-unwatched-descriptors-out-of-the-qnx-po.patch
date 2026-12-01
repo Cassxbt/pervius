@@ -1,7 +1,7 @@
 From 680e1dbeb7ce4ecc3c124885d9a0f3413f65e81a Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 09:20:15 -0500
-Subject: [PATCH 7/9] runtime: keep unwatched descriptors out of the qnx poll
+Subject: [PATCH 07/17] runtime: keep unwatched descriptors out of the qnx poll
  set
 
 QNX's poll reports POLLHUP for a hung-up socket and POLLNVAL for a

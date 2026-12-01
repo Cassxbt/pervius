@@ -1,7 +1,7 @@
 From d98ccd6918683536da966c19e45e745a971535e3 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:40:43 -0500
-Subject: [PATCH 4/9] runtime: keep qnx netpoll(0) from waiting on a blocking
+Subject: [PATCH 04/17] runtime: keep qnx netpoll(0) from waiting on a blocking
  poll
 
 A blocking netpoll holds mtxset for the whole poll(2) call, and

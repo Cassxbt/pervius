@@ -1,7 +1,7 @@
 From 73d3a44fc042508de89502d9cbe56c23bc666b37 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 01:40:37 -0500
-Subject: [PATCH 1/9] cmd, internal: register GOOS=qnx for arm64
+Subject: [PATCH 01/17] cmd, internal: register GOOS=qnx for arm64
 
 Adds qnx to the known and unix OS lists, a Hqnx ELF head type whose
 interpreter is /usr/lib/ldqnx-64.so.2, PT_GNU_STACK, libc-based syscall
