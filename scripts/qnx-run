@@ -1,0 +1,11 @@
+#!/bin/bash
+# Copies a QNX executable to the QEMU guest and runs it there, passing its
+# output and exit status through. Used as GORUN by syscall/mkerrors.sh.
+#   qnx-run ./prog [args...]
+set -euo pipefail
+vm="$(cd "$(dirname "$0")/../vm" && pwd)"
+prog=$1
+shift
+name="qnx-run-$(basename "$prog")-$$"
+"$vm/ssh.sh" --put "$prog" "/tmp/$name"
+"$vm/ssh.sh" "chmod +x /tmp/$name && /tmp/$name $*; s=\$?; rm -f /tmp/$name; exit \$s"
