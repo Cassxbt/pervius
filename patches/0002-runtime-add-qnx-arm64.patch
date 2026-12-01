@@ -1,0 +1,2054 @@
+From d28e87890a4aad87d4d8314f7773dd55dee38696 Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 01:51:57 -0500
+Subject: [PATCH 2/9] runtime: add qnx/arm64
+
+The runtime reaches QNX through libc, like openbsd: trampolines in
+sys_qnx_arm64.s convert to the C ABI, g lives in TPIDR_EL0 TLS (local-exec,
+always saved), threads come from pthread_create, Ms park on POSIX semaphores
+(sem_clockwait on CLOCK_MONOTONIC; sem_post is async-signal-safe), and the
+network poller uses poll(2) with a wakeup pipe, after netpoll_aix.go.
+
+Constants and layouts come from QNX SDP 8.0 public headers via a generator
+run on the target; compile-time checks pin each struct size and offset.
+QNX has no SA_RESTART and no madvise: interrupted calls return EINTR, and
+the scavenger does not return memory to the OS yet.
+
+qnx links externally through qcc. The linker forces that itself, so cmd/go
+does not require cgo for it.
+---
+ src/cmd/dist/build.go              |   3 -
+ src/cmd/link/internal/ld/config.go |   7 +
+ src/internal/platform/supported.go |   3 -
+ src/runtime/defs_qnx_arm64.go      | 221 ++++++++++++++++
+ src/runtime/lock_sema.go           |   2 +-
+ src/runtime/mem_qnx.go             |  73 ++++++
+ src/runtime/mmap.go                |   2 +-
+ src/runtime/nbpipe_pipe2.go        |   2 +-
+ src/runtime/netpoll.go             |   2 +-
+ src/runtime/netpoll_qnx.go         | 206 +++++++++++++++
+ src/runtime/os_qnx.go              | 264 +++++++++++++++++++
+ src/runtime/os_qnx_arm64.go        |  11 +
+ src/runtime/proc.go                |   6 +-
+ src/runtime/rt0_qnx_arm64.s        |  13 +
+ src/runtime/signal_arm64.go        |   2 +-
+ src/runtime/signal_qnx.go          |  66 +++++
+ src/runtime/signal_qnx_arm64.go    |  67 +++++
+ src/runtime/stubs2.go              |   2 +-
+ src/runtime/stubs3.go              |   2 +-
+ src/runtime/sys_libc.go            |   2 +-
+ src/runtime/sys_qnx.go             | 408 +++++++++++++++++++++++++++++
+ src/runtime/sys_qnx_arm64.s        | 365 ++++++++++++++++++++++++++
+ src/runtime/timestub2.go           |   2 +-
+ src/runtime/tls_arm64.h            |   4 +
+ src/runtime/tls_arm64.s            |   4 +
+ 25 files changed, 1721 insertions(+), 18 deletions(-)
+ create mode 100644 src/runtime/defs_qnx_arm64.go
+ create mode 100644 src/runtime/mem_qnx.go
+ create mode 100644 src/runtime/netpoll_qnx.go
+ create mode 100644 src/runtime/os_qnx.go
+ create mode 100644 src/runtime/os_qnx_arm64.go
+ create mode 100644 src/runtime/rt0_qnx_arm64.s
+ create mode 100644 src/runtime/signal_qnx.go
+ create mode 100644 src/runtime/signal_qnx_arm64.go
+ create mode 100644 src/runtime/sys_qnx.go
+ create mode 100644 src/runtime/sys_qnx_arm64.s
+
+diff --git a/src/cmd/dist/build.go b/src/cmd/dist/build.go
+index b423686..4ff673f 100644
+--- a/src/cmd/dist/build.go
++++ b/src/cmd/dist/build.go
+@@ -652,9 +652,6 @@ func mustLinkExternal(goos, goarch string, cgoEnabled bool) bool {
+ 		if goarch == "arm64" {
+ 			return true
+ 		}
+-	case "qnx":
+-		// The internal linker does not yet emit the dynamic sections QNX's loader needs.
+-		return true
+ 	}
+ 	return false
+ }
+diff --git a/src/cmd/link/internal/ld/config.go b/src/cmd/link/internal/ld/config.go
+index 802fb35..92e3884 100644
+--- a/src/cmd/link/internal/ld/config.go
++++ b/src/cmd/link/internal/ld/config.go
+@@ -128,6 +128,13 @@ func mustLinkExternal(ctxt *Link) (res bool, reason string) {
+ 		return true, fmt.Sprintf("%s/%s requires external linking", buildcfg.GOOS, buildcfg.GOARCH)
+ 	}
+ 
++	// The internal linker does not yet emit the dynamic sections QNX's loader
++	// needs, so qnx links through qcc. This is decided here rather than in
++	// platform.MustLinkExternal because it does not require cgo.
++	if buildcfg.GOOS == "qnx" {
++		return true, "qnx links with qcc"
++	}
++
+ 	if *flagMsan {
+ 		return true, "msan"
+ 	}
+diff --git a/src/internal/platform/supported.go b/src/internal/platform/supported.go
+index ee15669..778d727 100644
+--- a/src/internal/platform/supported.go
++++ b/src/internal/platform/supported.go
+@@ -117,9 +117,6 @@ func MustLinkExternal(goos, goarch string, withCgo bool) bool {
+ 		if goarch == "arm64" {
+ 			return true
+ 		}
+-	case "qnx":
+-		// The internal linker does not yet emit the dynamic sections QNX's loader needs.
+-		return true
+ 	}
+ 	return false
+ }
+diff --git a/src/runtime/defs_qnx_arm64.go b/src/runtime/defs_qnx_arm64.go
+new file mode 100644
+index 0000000..0d24acd
+--- /dev/null
++++ b/src/runtime/defs_qnx_arm64.go
+@@ -0,0 +1,221 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++// Constants and layouts from QNX SDP 8.0 public headers for aarch64le,
++// produced by running port/gen/mkdefs.c on the target. Struct layouts below
++// are checked against the offsets that program printed.
++
++package runtime
++
++import "unsafe"
++
++const (
++	_EINTR                   = 0x4
++	_EFAULT                  = 0xe
++	_EAGAIN                  = 0xb
++	_ETIMEDOUT               = 0x104
++	_ENOMEM                  = 0xc
++	_ESRCH                   = 0x3
++	_EBADF                   = 0x9
++	_EINVAL                  = 0x16
++	_ENOSYS                  = 0x59
++	_EPERM                   = 0x1
++	_O_RDONLY                = 0
++	_O_WRONLY                = 0x1
++	_O_RDWR                  = 0x2
++	_O_NONBLOCK              = 0x80
++	_O_CREAT                 = 0x100
++	_O_TRUNC                 = 0x200
++	_O_CLOEXEC               = 0x2000
++	_F_GETFL                 = 0x3
++	_F_SETFL                 = 0x4
++	_F_GETFD                 = 0x1
++	_PROT_NONE               = 0
++	_PROT_READ               = 0x100
++	_PROT_WRITE              = 0x200
++	_PROT_EXEC               = 0x400
++	_MAP_ANON                = 0x80000
++	_MAP_PRIVATE             = 0x2
++	_MAP_FIXED               = 0x10
++	_MAP_SHARED              = 0x1
++	_MAP_STACK               = 0x1000
++	_SA_SIGINFO              = 0x2
++	_SA_ONSTACK              = 0x8
++	_SA_NODEFER              = 0x10
++	_SA_RESETHAND            = 0x4
++	_SIG_BLOCK               = 0
++	_SIG_UNBLOCK             = 0x1
++	_SIG_SETMASK             = 0x2
++	_SS_ONSTACK              = 0x1
++	_SS_DISABLE              = 0x2
++	_MINSIGSTKSZ             = 3072
++	_SIGSTKSZ                = 65536
++	_PTHREAD_CREATE_DETACHED = 0x1
++	_PTHREAD_CREATE_JOINABLE = 0
++	_CLOCK_REALTIME          = 0
++	_CLOCK_MONOTONIC         = 0x2
++	_ITIMER_REAL             = 0
++	_ITIMER_VIRTUAL          = 0x1
++	_ITIMER_PROF             = 0x2
++	_SC_NPROCESSORS_ONLN     = 0x5b
++	_SC_PAGESIZE             = 0xb
++	_POLLIN                  = 0x5
++	_POLLOUT                 = 0x2
++	_POLLERR                 = 0x20
++	_POLLHUP                 = 0x40
++	_POLLNVAL                = 0x1000
++	_POLLPRI                 = 0x8
++
++	_SIGHUP    = 0x1
++	_SIGINT    = 0x2
++	_SIGQUIT   = 0x3
++	_SIGILL    = 0x4
++	_SIGTRAP   = 0x5
++	_SIGABRT   = 0x6
++	_SIGEMT    = 0x7
++	_SIGFPE    = 0x8
++	_SIGKILL   = 0x9
++	_SIGBUS    = 0xa
++	_SIGSEGV   = 0xb
++	_SIGSYS    = 0xc
++	_SIGPIPE   = 0xd
++	_SIGALRM   = 0xe
++	_SIGTERM   = 0xf
++	_SIGUSR1   = 0x10
++	_SIGUSR2   = 0x11
++	_SIGCHLD   = 0x12
++	_SIGPWR    = 0x13
++	_SIGWINCH  = 0x14
++	_SIGURG    = 0x15
++	_SIGIO     = 0x16
++	_SIGSTOP   = 0x17
++	_SIGTSTP   = 0x18
++	_SIGCONT   = 0x19
++	_SIGTTIN   = 0x1a
++	_SIGTTOU   = 0x1b
++	_SIGVTALRM = 0x1c
++	_SIGPROF   = 0x1d
++	_SIGXCPU   = 0x1e
++	_SIGXFSZ   = 0x1f
++	_SIGRTMIN  = 0x29
++	_SIGRTMAX  = 0x38
++	_NSIG      = 57
++
++	_FPE_INTDIV  = 0x1
++	_FPE_INTOVF  = 0x2
++	_FPE_FLTDIV  = 0x3
++	_FPE_FLTOVF  = 0x4
++	_FPE_FLTUND  = 0x5
++	_FPE_FLTRES  = 0x6
++	_FPE_FLTINV  = 0x7
++	_FPE_FLTSUB  = 0x8
++	_BUS_ADRALN  = 0x1
++	_BUS_ADRERR  = 0x2
++	_BUS_OBJERR  = 0x3
++	_SEGV_MAPERR = 0x1
++	_SEGV_ACCERR = 0x2
++	_SI_USER     = 0
++)
++
++// QNX has no SA_RESTART: interrupted calls return EINTR and callers retry.
++const _SA_RESTART = 0
++
++// sigset_t is 64 bits; signal n is bit n-1.
++type sigset uint64
++
++type sigactiont struct {
++	sa_sigaction uintptr // union of sa_handler and sa_sigaction
++	sa_flags     int32
++	_            int32
++	sa_mask      sigset
++}
++
++type siginfo struct {
++	si_signo int32
++	si_code  int32
++	si_errno int32
++	_        [20]byte
++	si_addr  uintptr
++	_        [8]byte
++}
++
++type stackt struct {
++	ss_sp    uintptr
++	ss_size  uintptr
++	ss_flags int32
++	_        int32
++}
++
++// cpuregs is AARCH64_CPU_REGISTERS: x0-x30, sp in gpr[31], then elr and pstate.
++type cpuregs struct {
++	gpr    [32]uint64
++	elr    uint64
++	pstate uint64
++}
++
++type mcontext struct {
++	cpu cpuregs
++	fpu [520]byte
++	_   [8]byte // AARCH64_CPU_REGISTERS is 16-byte aligned, so mcontext_t is 800 bytes
++}
++
++type ucontext struct {
++	uc_link     *ucontext
++	uc_sigmask  sigset
++	uc_stack    stackt
++	_           [8]byte // uc_mcontext is 16-byte aligned
++	uc_mcontext mcontext
++}
++
++type timespec struct {
++	tv_sec  int64
++	tv_nsec int64
++}
++
++//go:nosplit
++func (ts *timespec) setNsec(ns int64) {
++	ts.tv_sec = ns / 1e9
++	ts.tv_nsec = ns % 1e9
++}
++
++type timeval struct {
++	tv_sec  int64
++	tv_usec int32
++	_       int32
++}
++
++func (tv *timeval) set_usec(x int32) {
++	tv.tv_usec = x
++}
++
++type itimerval struct {
++	it_interval timeval
++	it_value    timeval
++}
++
++type pollfd struct {
++	fd      int32
++	events  int16
++	revents int16
++}
++
++type pthread int32
++type pthreadattr [104]byte
++type semt [8]byte
++
++// Compile-time checks of the layouts printed by mkdefs.
++const (
++	_ = -uintptr(unsafe.Sizeof(sigactiont{}) ^ 24)
++	_ = -uintptr(unsafe.Offsetof(sigactiont{}.sa_mask) ^ 16)
++	_ = -uintptr(unsafe.Sizeof(siginfo{}) ^ 48)
++	_ = -uintptr(unsafe.Offsetof(siginfo{}.si_addr) ^ 32)
++	_ = -uintptr(unsafe.Sizeof(stackt{}) ^ 24)
++	_ = -uintptr(unsafe.Sizeof(ucontext{}) ^ 848)
++	_ = -uintptr(unsafe.Offsetof(ucontext{}.uc_mcontext) ^ 48)
++	_ = -uintptr(unsafe.Offsetof(cpuregs{}.elr) ^ 256)
++	_ = -uintptr(unsafe.Sizeof(mcontext{}) ^ 800)
++	_ = -uintptr(unsafe.Sizeof(timeval{}) ^ 16)
++	_ = -uintptr(unsafe.Sizeof(itimerval{}) ^ 32)
++	_ = -uintptr(unsafe.Sizeof(pollfd{}) ^ 8)
++)
+diff --git a/src/runtime/lock_sema.go b/src/runtime/lock_sema.go
+index 3e1b07b..1d3cc06 100644
+--- a/src/runtime/lock_sema.go
++++ b/src/runtime/lock_sema.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || netbsd || openbsd || plan9 || solaris || windows
++//go:build aix || darwin || netbsd || openbsd || plan9 || qnx || solaris || windows
+ 
+ package runtime
+ 
+diff --git a/src/runtime/mem_qnx.go b/src/runtime/mem_qnx.go
+new file mode 100644
+index 0000000..31ef4b0
+--- /dev/null
++++ b/src/runtime/mem_qnx.go
+@@ -0,0 +1,73 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++import "unsafe"
++
++// Don't split the stack as this function may be invoked without a valid G,
++// which prevents us from allocating more stack.
++//
++//go:nosplit
++func sysAllocOS(n uintptr, _ string) unsafe.Pointer {
++	v, err := mmap(nil, n, _PROT_READ|_PROT_WRITE, _MAP_ANON|_MAP_PRIVATE, -1, 0)
++	if err != 0 {
++		return nil
++	}
++	return v
++}
++
++// QNX 8 has no madvise. posix_madvise(POSIX_MADV_DISCARD_NP) returns success
++// without discarding anything, so pages are not returned to the OS yet: the
++// scavenger keeps them mapped and their contents intact. needZeroAfterSysUnusedOS
++// still reports true, so the allocator never relies on released pages being zero.
++func sysUnusedOS(v unsafe.Pointer, n uintptr) {
++}
++
++func sysUsedOS(v unsafe.Pointer, n uintptr) {
++}
++
++func sysHugePageOS(v unsafe.Pointer, n uintptr) {
++}
++
++func sysNoHugePageOS(v unsafe.Pointer, n uintptr) {
++}
++
++func sysHugePageCollapseOS(v unsafe.Pointer, n uintptr) {
++}
++
++// Don't split the stack as this function may be invoked without a valid G,
++// which prevents us from allocating more stack.
++//
++//go:nosplit
++func sysFreeOS(v unsafe.Pointer, n uintptr) {
++	munmap(v, n)
++}
++
++func sysFaultOS(v unsafe.Pointer, n uintptr) {
++	mmap(v, n, _PROT_NONE, _MAP_ANON|_MAP_PRIVATE|_MAP_FIXED, -1, 0)
++}
++
++func sysReserveOS(v unsafe.Pointer, n uintptr, _ string) unsafe.Pointer {
++	p, err := mmap(v, n, _PROT_NONE, _MAP_ANON|_MAP_PRIVATE, -1, 0)
++	if err != 0 {
++		return nil
++	}
++	return p
++}
++
++func sysMapOS(v unsafe.Pointer, n uintptr, _ string) {
++	p, err := mmap(v, n, _PROT_READ|_PROT_WRITE, _MAP_ANON|_MAP_FIXED|_MAP_PRIVATE, -1, 0)
++	if err == _ENOMEM {
++		throw("runtime: out of memory")
++	}
++	if p != v || err != 0 {
++		print("runtime: mmap(", v, ", ", n, ") returned ", p, ", ", err, "\n")
++		throw("runtime: cannot map pages in arena address space")
++	}
++}
++
++func needZeroAfterSysUnusedOS() bool {
++	return true
++}
+diff --git a/src/runtime/mmap.go b/src/runtime/mmap.go
+index 9a7b298..5621e21 100644
+--- a/src/runtime/mmap.go
++++ b/src/runtime/mmap.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !js && !((linux && (amd64 || arm64 || loong64)) || (freebsd && amd64)) && !openbsd && !plan9 && !solaris && !windows
++//go:build !aix && !darwin && !js && !((linux && (amd64 || arm64 || loong64)) || (freebsd && amd64)) && !openbsd && !plan9 && !qnx && !solaris && !windows
+ 
+ package runtime
+ 
+diff --git a/src/runtime/nbpipe_pipe2.go b/src/runtime/nbpipe_pipe2.go
+index 22d60b4..d49bdfc 100644
+--- a/src/runtime/nbpipe_pipe2.go
++++ b/src/runtime/nbpipe_pipe2.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build dragonfly || freebsd || linux || netbsd || openbsd || solaris
++//go:build dragonfly || freebsd || linux || netbsd || openbsd || qnx || solaris
+ 
+ package runtime
+ 
+diff --git a/src/runtime/netpoll.go b/src/runtime/netpoll.go
+index fab921e..8fcebea 100644
+--- a/src/runtime/netpoll.go
++++ b/src/runtime/netpoll.go
+@@ -345,7 +345,7 @@ func poll_runtime_pollWait(pd *pollDesc, mode int) int {
+ 		return errcode
+ 	}
+ 	// As for now only Solaris, illumos, AIX and wasip1 use level-triggered IO.
+-	if GOOS == "solaris" || GOOS == "illumos" || GOOS == "aix" || GOOS == "wasip1" {
++	if GOOS == "solaris" || GOOS == "illumos" || GOOS == "aix" || GOOS == "qnx" || GOOS == "wasip1" {
+ 		netpollarm(pd, mode)
+ 	}
+ 	for !netpollblock(pd, int32(mode), false) {
+diff --git a/src/runtime/netpoll_qnx.go b/src/runtime/netpoll_qnx.go
+new file mode 100644
+index 0000000..3609235
+--- /dev/null
++++ b/src/runtime/netpoll_qnx.go
+@@ -0,0 +1,206 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++import (
++	"internal/runtime/atomic"
++	"unsafe"
++)
++
++// QNX 8 ships neither epoll nor kqueue, so the network poller is built on
++// poll(2) with a wakeup pipe, following netpoll_aix.go. Descriptors are armed
++// one-shot: netpoll clears an event after reporting it and netpollarm re-arms.
++
++var (
++	pfds           []pollfd
++	pds            []*pollDesc
++	mtxpoll        mutex
++	mtxset         mutex
++	rdwake         int32
++	wrwake         int32
++	pendingUpdates int32
++
++	netpollWakeSig atomic.Uint32 // used to avoid duplicate calls of netpollBreak
++)
++
++func netpollinit() {
++	r, w, errno := nonblockingPipe()
++	if errno != 0 {
++		throw("netpollinit: failed to create pipe")
++	}
++	rdwake = r
++	wrwake = w
++
++	pfds = make([]pollfd, 1, 128)
++	pfds[0].fd = rdwake
++	pfds[0].events = _POLLIN
++
++	pds = make([]*pollDesc, 1, 128)
++	pds[0] = nil
++}
++
++func netpollIsPollDescriptor(fd uintptr) bool {
++	return fd == uintptr(rdwake) || fd == uintptr(wrwake)
++}
++
++// netpollwakeup writes on wrwake to wake poll before the descriptor set changes.
++func netpollwakeup() {
++	if pendingUpdates == 0 {
++		pendingUpdates = 1
++		b := [1]byte{0}
++		write(uintptr(wrwake), unsafe.Pointer(&b[0]), 1)
++	}
++}
++
++func netpollopen(fd uintptr, pd *pollDesc) int32 {
++	lock(&mtxpoll)
++	netpollwakeup()
++
++	lock(&mtxset)
++	unlock(&mtxpoll)
++
++	// mtxset protects against stale pollDescs, so pd.fdseq is not needed.
++	pd.user = uint32(len(pfds))
++	pfds = append(pfds, pollfd{fd: int32(fd)})
++	pds = append(pds, pd)
++	unlock(&mtxset)
++	return 0
++}
++
++func netpollclose(fd uintptr) int32 {
++	lock(&mtxpoll)
++	netpollwakeup()
++
++	lock(&mtxset)
++	unlock(&mtxpoll)
++
++	for i := 0; i < len(pfds); i++ {
++		if pfds[i].fd == int32(fd) {
++			pfds[i] = pfds[len(pfds)-1]
++			pfds = pfds[:len(pfds)-1]
++
++			pds[i] = pds[len(pds)-1]
++			pds[i].user = uint32(i)
++			pds = pds[:len(pds)-1]
++			break
++		}
++	}
++	unlock(&mtxset)
++	return 0
++}
++
++func netpollarm(pd *pollDesc, mode int) {
++	lock(&mtxpoll)
++	netpollwakeup()
++
++	lock(&mtxset)
++	unlock(&mtxpoll)
++
++	switch mode {
++	case 'r':
++		pfds[pd.user].events |= _POLLIN
++	case 'w':
++		pfds[pd.user].events |= _POLLOUT
++	}
++	unlock(&mtxset)
++}
++
++// netpollBreak interrupts a poll.
++func netpollBreak() {
++	// Failing to cas indicates there is an in-flight wakeup, so we're done here.
++	if !netpollWakeSig.CompareAndSwap(0, 1) {
++		return
++	}
++	b := [1]byte{0}
++	write(uintptr(wrwake), unsafe.Pointer(&b[0]), 1)
++}
++
++// netpoll checks for ready network connections.
++// Returns a list of goroutines that become runnable,
++// and a delta to add to netpollWaiters.
++// This must never return an empty list with a non-zero delta.
++//
++// delay < 0: blocks indefinitely
++// delay == 0: does not block, just polls
++// delay > 0: block for up to that many nanoseconds
++//
++//go:nowritebarrierrec
++func netpoll(delay int64) (gList, int32) {
++	var timeout int32
++	switch {
++	case delay < 0:
++		timeout = -1
++	case delay == 0:
++		timeout = 0
++	case delay < 1e6:
++		timeout = 1
++	case delay < 1e15:
++		timeout = int32(min(delay/1e6, 1<<31-1))
++	default:
++		// An arbitrary cap on how long to wait for a timer.
++		timeout = 1 << 30
++	}
++retry:
++	lock(&mtxpoll)
++	lock(&mtxset)
++	pendingUpdates = 0
++	unlock(&mtxpoll)
++
++	n := poll(&pfds[0], uint32(len(pfds)), timeout)
++	if n < 0 {
++		if n != -_EINTR {
++			println("runtime: poll errno=", -n, " len(pfds)=", len(pfds))
++			throw("poll failed")
++		}
++		unlock(&mtxset)
++		// If a timed sleep was interrupted, return to recalculate the sleep.
++		if timeout != -1 {
++			return gList{}, 0
++		}
++		goto retry
++	}
++
++	if n != 0 && pfds[0].revents&(_POLLIN|_POLLHUP|_POLLERR) != 0 {
++		if delay != 0 {
++			// A netpollwakeup could be picked up by a non-blocking poll.
++			// Only drain the wakeup pipe when blocking.
++			var b [1]byte
++			for read(rdwake, unsafe.Pointer(&b[0]), 1) == 1 {
++			}
++			netpollWakeSig.Store(0)
++		}
++		// Still look at the other fds, as netpollBreak might have been called.
++		n--
++	}
++
++	var toRun gList
++	delta := int32(0)
++	for i := 1; i < len(pfds) && n > 0; i++ {
++		pfd := &pfds[i]
++
++		var mode int32
++		if pfd.revents&(_POLLIN|_POLLHUP|_POLLERR) != 0 {
++			mode += 'r'
++			pfd.events &^= _POLLIN
++		}
++		if pfd.revents&(_POLLOUT|_POLLHUP|_POLLERR) != 0 {
++			mode += 'w'
++			pfd.events &^= _POLLOUT
++		}
++		if pfd.revents&_POLLNVAL != 0 {
++			// A descriptor closed under poll: wake both directions so the
++			// waiters observe the error instead of hanging.
++			mode = 'r' + 'w'
++			pfd.events = 0
++		}
++		if mode != 0 {
++			pds[i].setEventErr(pfd.revents&(_POLLERR|_POLLNVAL) != 0 && pfd.revents&(_POLLIN|_POLLOUT) == 0, 0)
++			delta += netpollready(&toRun, pds[i], mode)
++			n--
++		}
++	}
++	unlock(&mtxset)
++	return toRun, delta
++}
+diff --git a/src/runtime/os_qnx.go b/src/runtime/os_qnx.go
+new file mode 100644
+index 0000000..c9af7f2
+--- /dev/null
++++ b/src/runtime/os_qnx.go
+@@ -0,0 +1,264 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++import (
++	"internal/abi"
++	"unsafe"
++)
++
++type mOS struct {
++	// Each M parks on its own POSIX semaphore. sem_post is async-signal-safe,
++	// so semawakeup may be called from a signal handler.
++	sem         semt
++	initialized bool
++}
++
++var sigset_all = ^sigset(0)
++
++func getCPUCount() int32 {
++	if n := sysconf(_SC_NPROCESSORS_ONLN); n > 0 {
++		return int32(n)
++	}
++	return 1
++}
++
++func osinit() {
++	numCPUStartup = getCPUCount()
++	if n := sysconf(_SC_PAGESIZE); n > 0 {
++		physPageSize = uintptr(n)
++	}
++}
++
++//go:nosplit
++func semacreate(mp *m) {
++	if mp.initialized {
++		return
++	}
++	mp.initialized = true
++	if sem_init(&mp.sem, 0, 0) != 0 {
++		throw("sem_init")
++	}
++}
++
++//go:nosplit
++func semasleep(ns int64) int32 {
++	mp := getg().m
++	var deadline *timespec
++	var ts timespec
++	if ns >= 0 {
++		ts.setNsec(nanotime() + ns)
++		deadline = &ts
++	}
++	for {
++		switch err := sem_clockwait(&mp.sem, _CLOCK_MONOTONIC, deadline); err {
++		case 0:
++			return 0
++		case _ETIMEDOUT:
++			return -1
++		case _EINTR:
++			continue
++		default:
++			systemstack(func() {
++				print("runtime: sem_clockwait errno=", err, "\n")
++				throw("semasleep")
++			})
++		}
++	}
++}
++
++//go:nosplit
++func semawakeup(mp *m) {
++	if sem_post(&mp.sem) != 0 {
++		systemstack(func() {
++			throw("sem_post")
++		})
++	}
++}
++
++// mstart_stub provides glue code to call mstart from pthread_create.
++func mstart_stub()
++
++// May run with m.p==nil, so write barriers are not allowed.
++//
++//go:nowritebarrierrec
++func newosproc(mp *m) {
++	var attr pthreadattr
++	if err := pthread_attr_init(&attr); err != 0 {
++		writeErrStr(failthreadcreate)
++		exit(1)
++	}
++
++	// Find out OS stack size for our own stack guard.
++	var stacksize uintptr
++	if pthread_attr_getstacksize(&attr, &stacksize) != 0 {
++		writeErrStr(failthreadcreate)
++		exit(1)
++	}
++	mp.g0.stack.hi = stacksize // for mstart
++
++	// Tell the pthread library we won't join with this thread.
++	if pthread_attr_setdetachstate(&attr, _PTHREAD_CREATE_DETACHED) != 0 {
++		writeErrStr(failthreadcreate)
++		exit(1)
++	}
++
++	// Create the thread with all signals blocked; minit unblocks them.
++	var oset sigset
++	sigprocmask(_SIG_SETMASK, &sigset_all, &oset)
++	err := retryOnEAGAIN(func() int32 {
++		return pthread_create(&attr, abi.FuncPCABI0(mstart_stub), unsafe.Pointer(mp))
++	})
++	sigprocmask(_SIG_SETMASK, &oset, nil)
++	if err != 0 {
++		writeErrStr(failthreadcreate)
++		exit(1)
++	}
++
++	pthread_attr_destroy(&attr)
++}
++
++var urandom_dev = []byte("/dev/urandom\x00")
++
++//go:nosplit
++func readRandom(r []byte) int {
++	fd := open(&urandom_dev[0], _O_RDONLY, 0)
++	n := read(fd, unsafe.Pointer(&r[0]), int32(len(r)))
++	closefd(fd)
++	return int(n)
++}
++
++func goenvs() {
++	goenvs_unix()
++}
++
++// QNX has no issetugid; a process is in secure mode when its real and
++// effective user or group IDs differ.
++var secureMode bool
++
++func initSecureMode() {
++	secureMode = getuid() != geteuid() || getgid() != getegid()
++}
++
++func isSecureMode() bool {
++	return secureMode
++}
++
++// Called to initialize a new m (including the bootstrap m).
++// Called on the parent thread (main thread in case of bootstrap), can allocate memory.
++func mpreinit(mp *m) {
++	gsignalSize := int32(32 * 1024)
++	mp.gsignal = malg(gsignalSize)
++	mp.gsignal.m = mp
++}
++
++// Called to initialize a new m (including the bootstrap m).
++// Called on the new thread, can not allocate memory.
++func minit() {
++	getg().m.procid = uint64(pthread_self())
++	minitSignals()
++}
++
++// Called from dropm to undo the effect of an minit.
++//
++//go:nosplit
++func unminit() {
++	unminitSignals()
++	getg().m.procid = 0
++}
++
++// Called from mexit, but not from dropm, to undo the effect of thread-owned
++// resources in minit, semacreate, or elsewhere. Do not take locks after calling this.
++//
++// This always runs without a P, so //go:nowritebarrierrec is required.
++//
++//go:nowritebarrierrec
++func mdestroy(mp *m) {
++	if mp.initialized {
++		sem_destroy(&mp.sem)
++		mp.initialized = false
++	}
++}
++
++func sigtramp()
++
++//go:nosplit
++//go:nowritebarrierrec
++func setsig(i uint32, fn uintptr) {
++	var sa sigactiont
++	sa.sa_flags = _SA_SIGINFO | _SA_ONSTACK | _SA_RESTART
++	sa.sa_mask = sigset_all
++	if fn == abi.FuncPCABIInternal(sighandler) { // abi.FuncPCABIInternal(sighandler) matches the callers in signal_unix.go
++		fn = abi.FuncPCABI0(sigtramp)
++	}
++	sa.sa_sigaction = fn
++	sigaction(i, &sa, nil)
++}
++
++//go:nosplit
++//go:nowritebarrierrec
++func setsigstack(i uint32) {
++	throw("setsigstack")
++}
++
++//go:nosplit
++//go:nowritebarrierrec
++func getsig(i uint32) uintptr {
++	var sa sigactiont
++	sigaction(i, nil, &sa)
++	return sa.sa_sigaction
++}
++
++// setSignalstackSP sets the ss_sp field of a stackt.
++//
++//go:nosplit
++func setSignalstackSP(s *stackt, sp uintptr) {
++	s.ss_sp = sp
++}
++
++//go:nosplit
++//go:nowritebarrierrec
++func sigaddset(mask *sigset, i int) {
++	*mask |= 1 << (uint32(i) - 1)
++}
++
++func sigdelset(mask *sigset, i int) {
++	*mask &^= 1 << (uint32(i) - 1)
++}
++
++//go:nosplit
++func (c *sigctxt) fixsigcode(sig uint32) {
++}
++
++func setProcessCPUProfiler(hz int32) {
++	setProcessCPUProfilerTimer(hz)
++}
++
++func setThreadCPUProfiler(hz int32) {
++	setThreadCPUProfilerHz(hz)
++}
++
++//go:nosplit
++func validSIGPROF(mp *m, c *sigctxt) bool {
++	return true
++}
++
++//go:nosplit
++func raise(sig uint32) {
++	pthread_kill(pthread_self(), sig)
++}
++
++func signalM(mp *m, sig int) {
++	pthread_kill(pthread(mp.procid), uint32(sig))
++}
++
++// sigPerThreadSyscall is only used on linux, so we assign a bogus signal
++// number.
++const sigPerThreadSyscall = 1 << 31
++
++//go:nosplit
++func runPerThreadSyscall() {
++	throw("runPerThreadSyscall only valid on linux")
++}
+diff --git a/src/runtime/os_qnx_arm64.go b/src/runtime/os_qnx_arm64.go
+new file mode 100644
+index 0000000..59ba146
+--- /dev/null
++++ b/src/runtime/os_qnx_arm64.go
+@@ -0,0 +1,11 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++//go:nosplit
++func cputicks() int64 {
++	// nanotime() is a poor approximation of CPU ticks that is enough for the profiler.
++	return nanotime()
++}
+diff --git a/src/runtime/proc.go b/src/runtime/proc.go
+index 005c875..00c15c3 100644
+--- a/src/runtime/proc.go
++++ b/src/runtime/proc.go
+@@ -794,7 +794,7 @@ func getGodebugEarly() (string, bool) {
+ 	const prefix = "GODEBUG="
+ 	var env string
+ 	switch GOOS {
+-	case "aix", "darwin", "ios", "dragonfly", "freebsd", "netbsd", "openbsd", "illumos", "solaris", "linux":
++	case "aix", "darwin", "ios", "dragonfly", "freebsd", "netbsd", "openbsd", "illumos", "qnx", "solaris", "linux":
+ 		// Similar to goenv_unix but extracts the environment value for
+ 		// GODEBUG directly.
+ 		// TODO(moehrmann): remove when general goenvs() can be called before cpuinit()
+@@ -1830,7 +1830,7 @@ func startTheWorldWithSema(now int64, w worldStop) int64 {
+ // via libcall.
+ func usesLibcall() bool {
+ 	switch GOOS {
+-	case "aix", "darwin", "illumos", "ios", "openbsd", "solaris", "windows":
++	case "aix", "darwin", "illumos", "ios", "openbsd", "qnx", "solaris", "windows":
+ 		return true
+ 	}
+ 	return false
+@@ -1840,7 +1840,7 @@ func usesLibcall() bool {
+ // system-allocated stack.
+ func mStackIsSystemAllocated() bool {
+ 	switch GOOS {
+-	case "aix", "darwin", "plan9", "illumos", "ios", "openbsd", "solaris", "windows":
++	case "aix", "darwin", "plan9", "illumos", "ios", "openbsd", "qnx", "solaris", "windows":
+ 		return true
+ 	}
+ 	return false
+diff --git a/src/runtime/rt0_qnx_arm64.s b/src/runtime/rt0_qnx_arm64.s
+new file mode 100644
+index 0000000..d006e82
+--- /dev/null
++++ b/src/runtime/rt0_qnx_arm64.s
+@@ -0,0 +1,13 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++#include "textflag.h"
++
++// qnx/arm64 links externally, so the C runtime enters Go through main
++// (asm_arm64.s). This entry exists for -linkmode=internal experiments.
++TEXT _rt0_arm64_qnx(SB),NOSPLIT,$0
++	JMP	_rt0_arm64(SB)
++
++TEXT _rt0_arm64_qnx_lib(SB),NOSPLIT,$184
++	JMP	_rt0_arm64_lib(SB)
+diff --git a/src/runtime/signal_arm64.go b/src/runtime/signal_arm64.go
+index af7d29f..54d9806 100644
+--- a/src/runtime/signal_arm64.go
++++ b/src/runtime/signal_arm64.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build darwin || freebsd || linux || netbsd || openbsd
++//go:build darwin || freebsd || linux || netbsd || openbsd || qnx
+ 
+ package runtime
+ 
+diff --git a/src/runtime/signal_qnx.go b/src/runtime/signal_qnx.go
+new file mode 100644
+index 0000000..9207e72
+--- /dev/null
++++ b/src/runtime/signal_qnx.go
+@@ -0,0 +1,66 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++// Signal numbers from QNX <signal.h>. 33-40 are unassigned and 41-56 are SIGRTMIN-SIGRTMAX.
++var sigtable = [...]sigTabT{
++	/*  0 */ {0, "SIGNONE: no trap"},
++	/*  1 */ {_SigNotify + _SigKill, "SIGHUP: terminal line hangup"},
++	/*  2 */ {_SigNotify + _SigKill, "SIGINT: interrupt"},
++	/*  3 */ {_SigNotify + _SigThrow, "SIGQUIT: quit"},
++	/*  4 */ {_SigThrow + _SigUnblock, "SIGILL: illegal instruction"},
++	/*  5 */ {_SigThrow + _SigUnblock, "SIGTRAP: trace trap"},
++	/*  6 */ {_SigNotify + _SigThrow, "SIGABRT: abort"},
++	/*  7 */ {_SigThrow, "SIGEMT: emulate instruction executed"},
++	/*  8 */ {_SigPanic + _SigUnblock, "SIGFPE: floating-point exception"},
++	/*  9 */ {0, "SIGKILL: kill"},
++	/* 10 */ {_SigPanic + _SigUnblock, "SIGBUS: bus error"},
++	/* 11 */ {_SigPanic + _SigUnblock, "SIGSEGV: segmentation violation"},
++	/* 12 */ {_SigThrow, "SIGSYS: bad system call"},
++	/* 13 */ {_SigNotify, "SIGPIPE: write to broken pipe"},
++	/* 14 */ {_SigNotify, "SIGALRM: alarm clock"},
++	/* 15 */ {_SigNotify + _SigKill, "SIGTERM: termination"},
++	/* 16 */ {_SigNotify, "SIGUSR1: user-defined signal 1"},
++	/* 17 */ {_SigNotify, "SIGUSR2: user-defined signal 2"},
++	/* 18 */ {_SigNotify + _SigUnblock + _SigIgn, "SIGCHLD: child status has changed"},
++	/* 19 */ {_SigNotify, "SIGPWR: power-fail restart"},
++	/* 20 */ {_SigNotify + _SigIgn, "SIGWINCH: window size change"},
++	/* 21 */ {_SigNotify + _SigIgn, "SIGURG: urgent condition on socket"},
++	/* 22 */ {_SigNotify, "SIGIO: i/o now possible"},
++	/* 23 */ {0, "SIGSTOP: stop"},
++	/* 24 */ {_SigNotify + _SigDefault + _SigIgn, "SIGTSTP: keyboard stop"},
++	/* 25 */ {_SigNotify + _SigDefault + _SigIgn, "SIGCONT: continue after stop"},
++	/* 26 */ {_SigNotify + _SigDefault + _SigIgn, "SIGTTIN: background read from tty"},
++	/* 27 */ {_SigNotify + _SigDefault + _SigIgn, "SIGTTOU: background write to tty"},
++	/* 28 */ {_SigNotify, "SIGVTALRM: virtual alarm clock"},
++	/* 29 */ {_SigNotify + _SigUnblock, "SIGPROF: profiling alarm clock"},
++	/* 30 */ {_SigNotify, "SIGXCPU: cpu limit exceeded"},
++	/* 31 */ {_SigNotify, "SIGXFSZ: file size limit exceeded"},
++	/* 32 */ {0, "SIGDOOM: target thread unable to process signal"},
++	/* 33 */ {0, "signal 33: reserved"},
++	/* 34 */ {0, "signal 34: reserved"},
++	/* 35 */ {0, "signal 35: reserved"},
++	/* 36 */ {0, "signal 36: reserved"},
++	/* 37 */ {0, "signal 37: reserved"},
++	/* 38 */ {0, "signal 38: reserved"},
++	/* 39 */ {0, "signal 39: reserved"},
++	/* 40 */ {0, "signal 40: reserved"},
++	/* 41 */ {_SigNotify, "signal 41"},
++	/* 42 */ {_SigNotify, "signal 42"},
++	/* 43 */ {_SigNotify, "signal 43"},
++	/* 44 */ {_SigNotify, "signal 44"},
++	/* 45 */ {_SigNotify, "signal 45"},
++	/* 46 */ {_SigNotify, "signal 46"},
++	/* 47 */ {_SigNotify, "signal 47"},
++	/* 48 */ {_SigNotify, "signal 48"},
++	/* 49 */ {_SigNotify, "signal 49"},
++	/* 50 */ {_SigNotify, "signal 50"},
++	/* 51 */ {_SigNotify, "signal 51"},
++	/* 52 */ {_SigNotify, "signal 52"},
++	/* 53 */ {_SigNotify, "signal 53"},
++	/* 54 */ {_SigNotify, "signal 54"},
++	/* 55 */ {_SigNotify, "signal 55"},
++	/* 56 */ {_SigNotify, "signal 56"},
++}
+diff --git a/src/runtime/signal_qnx_arm64.go b/src/runtime/signal_qnx_arm64.go
+new file mode 100644
+index 0000000..478df00
+--- /dev/null
++++ b/src/runtime/signal_qnx_arm64.go
+@@ -0,0 +1,67 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++import "unsafe"
++
++type sigctxt struct {
++	info *siginfo
++	ctxt unsafe.Pointer
++}
++
++//go:nosplit
++//go:nowritebarrierrec
++func (c *sigctxt) regs() *cpuregs {
++	return &(*ucontext)(c.ctxt).uc_mcontext.cpu
++}
++
++func (c *sigctxt) r0() uint64  { return c.regs().gpr[0] }
++func (c *sigctxt) r1() uint64  { return c.regs().gpr[1] }
++func (c *sigctxt) r2() uint64  { return c.regs().gpr[2] }
++func (c *sigctxt) r3() uint64  { return c.regs().gpr[3] }
++func (c *sigctxt) r4() uint64  { return c.regs().gpr[4] }
++func (c *sigctxt) r5() uint64  { return c.regs().gpr[5] }
++func (c *sigctxt) r6() uint64  { return c.regs().gpr[6] }
++func (c *sigctxt) r7() uint64  { return c.regs().gpr[7] }
++func (c *sigctxt) r8() uint64  { return c.regs().gpr[8] }
++func (c *sigctxt) r9() uint64  { return c.regs().gpr[9] }
++func (c *sigctxt) r10() uint64 { return c.regs().gpr[10] }
++func (c *sigctxt) r11() uint64 { return c.regs().gpr[11] }
++func (c *sigctxt) r12() uint64 { return c.regs().gpr[12] }
++func (c *sigctxt) r13() uint64 { return c.regs().gpr[13] }
++func (c *sigctxt) r14() uint64 { return c.regs().gpr[14] }
++func (c *sigctxt) r15() uint64 { return c.regs().gpr[15] }
++func (c *sigctxt) r16() uint64 { return c.regs().gpr[16] }
++func (c *sigctxt) r17() uint64 { return c.regs().gpr[17] }
++func (c *sigctxt) r18() uint64 { return c.regs().gpr[18] }
++func (c *sigctxt) r19() uint64 { return c.regs().gpr[19] }
++func (c *sigctxt) r20() uint64 { return c.regs().gpr[20] }
++func (c *sigctxt) r21() uint64 { return c.regs().gpr[21] }
++func (c *sigctxt) r22() uint64 { return c.regs().gpr[22] }
++func (c *sigctxt) r23() uint64 { return c.regs().gpr[23] }
++func (c *sigctxt) r24() uint64 { return c.regs().gpr[24] }
++func (c *sigctxt) r25() uint64 { return c.regs().gpr[25] }
++func (c *sigctxt) r26() uint64 { return c.regs().gpr[26] }
++func (c *sigctxt) r27() uint64 { return c.regs().gpr[27] }
++func (c *sigctxt) r28() uint64 { return c.regs().gpr[28] }
++func (c *sigctxt) r29() uint64 { return c.regs().gpr[29] }
++func (c *sigctxt) lr() uint64  { return c.regs().gpr[30] }
++func (c *sigctxt) sp() uint64  { return c.regs().gpr[31] }
++
++//go:nosplit
++//go:nowritebarrierrec
++func (c *sigctxt) pc() uint64 { return c.regs().elr }
++
++func (c *sigctxt) fault() uintptr  { return c.info.si_addr }
++func (c *sigctxt) sigcode() uint64 { return uint64(c.info.si_code) }
++func (c *sigctxt) sigaddr() uint64 { return uint64(c.info.si_addr) }
++
++func (c *sigctxt) set_pc(x uint64)  { c.regs().elr = x }
++func (c *sigctxt) set_sp(x uint64)  { c.regs().gpr[31] = x }
++func (c *sigctxt) set_lr(x uint64)  { c.regs().gpr[30] = x }
++func (c *sigctxt) set_r28(x uint64) { c.regs().gpr[28] = x }
++
++func (c *sigctxt) set_sigcode(x uint64) { c.info.si_code = int32(x) }
++func (c *sigctxt) set_sigaddr(x uint64) { c.info.si_addr = uintptr(x) }
+diff --git a/src/runtime/stubs2.go b/src/runtime/stubs2.go
+index 39bde15..1702fcf 100644
+--- a/src/runtime/stubs2.go
++++ b/src/runtime/stubs2.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !js && !openbsd && !plan9 && !solaris && !wasip1 && !windows
++//go:build !aix && !darwin && !js && !openbsd && !plan9 && !qnx && !solaris && !wasip1 && !windows
+ 
+ package runtime
+ 
+diff --git a/src/runtime/stubs3.go b/src/runtime/stubs3.go
+index c3749f3..81f5124 100644
+--- a/src/runtime/stubs3.go
++++ b/src/runtime/stubs3.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !freebsd && !openbsd && !plan9 && !solaris && !wasip1
++//go:build !aix && !darwin && !freebsd && !openbsd && !plan9 && !qnx && !solaris && !wasip1
+ 
+ package runtime
+ 
+diff --git a/src/runtime/sys_libc.go b/src/runtime/sys_libc.go
+index 214e879..8410e54 100644
+--- a/src/runtime/sys_libc.go
++++ b/src/runtime/sys_libc.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build darwin || openbsd
++//go:build darwin || openbsd || qnx
+ 
+ package runtime
+ 
+diff --git a/src/runtime/sys_qnx.go b/src/runtime/sys_qnx.go
+new file mode 100644
+index 0000000..ba0f28f
+--- /dev/null
++++ b/src/runtime/sys_qnx.go
+@@ -0,0 +1,408 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package runtime
++
++import (
++	"internal/abi"
++	"internal/runtime/atomic"
++	"unsafe"
++)
++
++// QNX has no stable system call ABI for applications; every OS service is
++// reached through libc. The *_trampoline functions in sys_qnx_arm64.s convert
++// from the Go calling convention to the C one and call the libc function.
++
++//go:nosplit
++//go:cgo_unsafe_args
++func pthread_attr_init(attr *pthreadattr) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(pthread_attr_init_trampoline)), unsafe.Pointer(&attr))
++	KeepAlive(attr)
++	return ret
++}
++func pthread_attr_init_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func pthread_attr_destroy(attr *pthreadattr) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(pthread_attr_destroy_trampoline)), unsafe.Pointer(&attr))
++	KeepAlive(attr)
++	return ret
++}
++func pthread_attr_destroy_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func pthread_attr_getstacksize(attr *pthreadattr, size *uintptr) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(pthread_attr_getstacksize_trampoline)), unsafe.Pointer(&attr))
++	KeepAlive(attr)
++	KeepAlive(size)
++	return ret
++}
++func pthread_attr_getstacksize_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func pthread_attr_setdetachstate(attr *pthreadattr, state int) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(pthread_attr_setdetachstate_trampoline)), unsafe.Pointer(&attr))
++	KeepAlive(attr)
++	return ret
++}
++func pthread_attr_setdetachstate_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func pthread_create(attr *pthreadattr, start uintptr, arg unsafe.Pointer) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(pthread_create_trampoline)), unsafe.Pointer(&attr))
++	KeepAlive(attr)
++	KeepAlive(arg)
++	return ret
++}
++func pthread_create_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func pthread_self() (t pthread) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(pthread_self_trampoline)), unsafe.Pointer(&t))
++	return
++}
++func pthread_self_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func pthread_kill(t pthread, sig uint32) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(pthread_kill_trampoline)), unsafe.Pointer(&t))
++}
++func pthread_kill_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func sem_init(sem *semt, pshared, value uint32) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(sem_init_trampoline)), unsafe.Pointer(&sem))
++	KeepAlive(sem)
++	return ret
++}
++func sem_init_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func sem_destroy(sem *semt) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(sem_destroy_trampoline)), unsafe.Pointer(&sem))
++	KeepAlive(sem)
++	return ret
++}
++func sem_destroy_trampoline()
++
++// sem_post is async-signal-safe, so semawakeup may run on a signal stack.
++//
++//go:nosplit
++//go:cgo_unsafe_args
++func sem_post(sem *semt) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(sem_post_trampoline)), unsafe.Pointer(&sem))
++	KeepAlive(sem)
++	return ret
++}
++func sem_post_trampoline()
++
++// sem_clockwait returns 0 or a positive errno. A nil abstime waits forever.
++//
++//go:nosplit
++//go:cgo_unsafe_args
++func sem_clockwait(sem *semt, clock int32, abstime *timespec) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(sem_clockwait_trampoline)), unsafe.Pointer(&sem))
++	KeepAlive(sem)
++	KeepAlive(abstime)
++	return ret
++}
++func sem_clockwait_trampoline()
++
++//go:nosplit
++func osyield() {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(sched_yield_trampoline)), unsafe.Pointer(nil))
++}
++func sched_yield_trampoline()
++
++//go:nosplit
++func osyield_no_g() {
++	asmcgocall_no_g(unsafe.Pointer(abi.FuncPCABI0(sched_yield_trampoline)), unsafe.Pointer(nil))
++}
++
++//go:nosplit
++//go:cgo_unsafe_args
++func exit(code int32) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(exit_trampoline)), unsafe.Pointer(&code))
++}
++func exit_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func raiseproc(sig uint32) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(raiseproc_trampoline)), unsafe.Pointer(&sig))
++}
++func raiseproc_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func mmap(addr unsafe.Pointer, n uintptr, prot, flags, fd int32, off uint32) (unsafe.Pointer, int) {
++	args := struct {
++		addr            unsafe.Pointer
++		n               uintptr
++		prot, flags, fd int32
++		off             uint32
++		ret1            unsafe.Pointer
++		ret2            int
++	}{addr, n, prot, flags, fd, off, nil, 0}
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(mmap_trampoline)), unsafe.Pointer(&args))
++	KeepAlive(addr)
++	return args.ret1, args.ret2
++}
++func mmap_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func munmap(addr unsafe.Pointer, n uintptr) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(munmap_trampoline)), unsafe.Pointer(&addr))
++	KeepAlive(addr)
++}
++func munmap_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func open(name *byte, mode, perm int32) (ret int32) {
++	ret = libcCall(unsafe.Pointer(abi.FuncPCABI0(open_trampoline)), unsafe.Pointer(&name))
++	KeepAlive(name)
++	return
++}
++func open_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func closefd(fd int32) int32 {
++	return libcCall(unsafe.Pointer(abi.FuncPCABI0(close_trampoline)), unsafe.Pointer(&fd))
++}
++func close_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func read(fd int32, p unsafe.Pointer, n int32) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(read_trampoline)), unsafe.Pointer(&fd))
++	KeepAlive(p)
++	return ret
++}
++func read_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func write1(fd uintptr, p unsafe.Pointer, n int32) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(write_trampoline)), unsafe.Pointer(&fd))
++	KeepAlive(p)
++	return ret
++}
++func write_trampoline()
++
++func pipe2(flags int32) (r, w int32, errno int32) {
++	var p [2]int32
++	args := struct {
++		p     unsafe.Pointer
++		flags int32
++	}{noescape(unsafe.Pointer(&p)), flags}
++	errno = libcCall(unsafe.Pointer(abi.FuncPCABI0(pipe2_trampoline)), unsafe.Pointer(&args))
++	return p[0], p[1], errno
++}
++func pipe2_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func setitimer(mode int32, new, old *itimerval) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(setitimer_trampoline)), unsafe.Pointer(&mode))
++	KeepAlive(new)
++	KeepAlive(old)
++}
++func setitimer_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func usleep(usec uint32) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(usleep_trampoline)), unsafe.Pointer(&usec))
++}
++func usleep_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func usleep_no_g(usec uint32) {
++	asmcgocall_no_g(unsafe.Pointer(abi.FuncPCABI0(usleep_trampoline)), unsafe.Pointer(&usec))
++}
++
++//go:nosplit
++//go:cgo_unsafe_args
++func sysconf(name int32) (ret int64) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(sysconf_trampoline)), unsafe.Pointer(&name))
++	return
++}
++func sysconf_trampoline()
++
++//go:nosplit
++func fcntl(fd, cmd, arg int32) (ret int32, errno int32) {
++	args := struct {
++		fd, cmd, arg int32
++		ret, errno   int32
++	}{fd, cmd, arg, 0, 0}
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(fcntl_trampoline)), unsafe.Pointer(&args))
++	return args.ret, args.errno
++}
++func fcntl_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func nanotime1() int64 {
++	var ts timespec
++	args := struct {
++		clock_id int32
++		tp       unsafe.Pointer
++	}{_CLOCK_MONOTONIC, unsafe.Pointer(&ts)}
++	if errno := libcCall(unsafe.Pointer(abi.FuncPCABI0(clock_gettime_trampoline)), unsafe.Pointer(&args)); errno < 0 {
++		// Avoid growing the nosplit stack.
++		systemstack(func() {
++			println("runtime: errno", -errno)
++			throw("clock_gettime failed")
++		})
++	}
++	return ts.tv_sec*1e9 + int64(ts.tv_nsec)
++}
++func clock_gettime_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func walltime() (int64, int32) {
++	var ts timespec
++	args := struct {
++		clock_id int32
++		tp       unsafe.Pointer
++	}{_CLOCK_REALTIME, unsafe.Pointer(&ts)}
++	if errno := libcCall(unsafe.Pointer(abi.FuncPCABI0(clock_gettime_trampoline)), unsafe.Pointer(&args)); errno < 0 {
++		systemstack(func() {
++			println("runtime: errno", -errno)
++			throw("clock_gettime failed")
++		})
++	}
++	return ts.tv_sec, int32(ts.tv_nsec)
++}
++
++//go:nosplit
++//go:cgo_unsafe_args
++func poll(fds *pollfd, nfds uint32, timeout int32) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(poll_trampoline)), unsafe.Pointer(&fds))
++	KeepAlive(fds)
++	return ret
++}
++func poll_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func sigaction(sig uint32, new *sigactiont, old *sigactiont) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(sigaction_trampoline)), unsafe.Pointer(&sig))
++	KeepAlive(new)
++	KeepAlive(old)
++}
++func sigaction_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func sigprocmask(how uint32, new *sigset, old *sigset) {
++	// sigprocmask is called from sigsave, which is called from needm.
++	// As such, we have to be able to run with no g here.
++	asmcgocall_no_g(unsafe.Pointer(abi.FuncPCABI0(sigprocmask_trampoline)), unsafe.Pointer(&how))
++	KeepAlive(new)
++	KeepAlive(old)
++}
++func sigprocmask_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func sigaltstack(new *stackt, old *stackt) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(sigaltstack_trampoline)), unsafe.Pointer(&new))
++	KeepAlive(new)
++	KeepAlive(old)
++}
++func sigaltstack_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func getuid() (ret uint32) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(getuid_trampoline)), unsafe.Pointer(&ret))
++	return
++}
++func getuid_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func geteuid() (ret uint32) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(geteuid_trampoline)), unsafe.Pointer(&ret))
++	return
++}
++func geteuid_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func getgid() (ret uint32) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(getgid_trampoline)), unsafe.Pointer(&ret))
++	return
++}
++func getgid_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func getegid() (ret uint32) {
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(getegid_trampoline)), unsafe.Pointer(&ret))
++	return
++}
++func getegid_trampoline()
++
++// Threads are created and torn down by libc; Go never exits a thread directly.
++func exitThread(wait *atomic.Uint32) {
++	throw("exitThread")
++}
++
++// Tell the linker that the libc_* functions are to be found
++// in a system library, with the libc_ prefix missing.
++
++//go:cgo_import_dynamic libc_pthread_attr_init pthread_attr_init "libc.so.6"
++//go:cgo_import_dynamic libc_pthread_attr_destroy pthread_attr_destroy "libc.so.6"
++//go:cgo_import_dynamic libc_pthread_attr_getstacksize pthread_attr_getstacksize "libc.so.6"
++//go:cgo_import_dynamic libc_pthread_attr_setdetachstate pthread_attr_setdetachstate "libc.so.6"
++//go:cgo_import_dynamic libc_pthread_create pthread_create "libc.so.6"
++//go:cgo_import_dynamic libc_pthread_self pthread_self "libc.so.6"
++//go:cgo_import_dynamic libc_pthread_kill pthread_kill "libc.so.6"
++//go:cgo_import_dynamic libc_pthread_sigmask pthread_sigmask "libc.so.6"
++//go:cgo_import_dynamic libc_sem_init sem_init "libc.so.6"
++//go:cgo_import_dynamic libc_sem_destroy sem_destroy "libc.so.6"
++//go:cgo_import_dynamic libc_sem_post sem_post "libc.so.6"
++//go:cgo_import_dynamic libc_sem_wait sem_wait "libc.so.6"
++//go:cgo_import_dynamic libc_sem_clockwait sem_clockwait "libc.so.6"
++//go:cgo_import_dynamic libc___get_errno_ptr __get_errno_ptr "libc.so.6"
++//go:cgo_import_dynamic libc_SchedYield SchedYield "libc.so.6"
++//go:cgo_import_dynamic libc_exit exit "libc.so.6"
++//go:cgo_import_dynamic libc_getpid getpid "libc.so.6"
++//go:cgo_import_dynamic libc_kill kill "libc.so.6"
++//go:cgo_import_dynamic libc_mmap mmap "libc.so.6"
++//go:cgo_import_dynamic libc_munmap munmap "libc.so.6"
++//go:cgo_import_dynamic libc_open open "libc.so.6"
++//go:cgo_import_dynamic libc_close close "libc.so.6"
++//go:cgo_import_dynamic libc_read read "libc.so.6"
++//go:cgo_import_dynamic libc_write write "libc.so.6"
++//go:cgo_import_dynamic libc_pipe2 pipe2 "libc.so.6"
++//go:cgo_import_dynamic libc_setitimer setitimer "libc.so.6"
++//go:cgo_import_dynamic libc_usleep usleep "libc.so.6"
++//go:cgo_import_dynamic libc_sysconf sysconf "libc.so.6"
++//go:cgo_import_dynamic libc_fcntl fcntl "libc.so.6"
++//go:cgo_import_dynamic libc_clock_gettime clock_gettime "libc.so.6"
++//go:cgo_import_dynamic libc_poll poll "libc.so.6"
++//go:cgo_import_dynamic libc_sigaction sigaction "libc.so.6"
++//go:cgo_import_dynamic libc_sigaltstack sigaltstack "libc.so.6"
++//go:cgo_import_dynamic libc_getuid getuid "libc.so.6"
++//go:cgo_import_dynamic libc_geteuid geteuid "libc.so.6"
++//go:cgo_import_dynamic libc_getgid getgid "libc.so.6"
++//go:cgo_import_dynamic libc_getegid getegid "libc.so.6"
++
++//go:cgo_import_dynamic _ _ "libc.so.6"
+diff --git a/src/runtime/sys_qnx_arm64.s b/src/runtime/sys_qnx_arm64.s
+new file mode 100644
+index 0000000..d673cdd
+--- /dev/null
++++ b/src/runtime/sys_qnx_arm64.s
+@@ -0,0 +1,365 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++//
++// System calls and other sys.stuff for arm64, QNX.
++// All OS services are reached through libc; these trampolines convert
++// from the Go calling convention to the C calling convention.
++
++#include "go_asm.h"
++#include "go_tls.h"
++#include "textflag.h"
++#include "cgo/abi_arm64.h"
++
++// mstart_stub is the first function executed on a new thread started by pthread_create.
++// It just does some low-level setup and then calls mstart.
++// Note: called with the C calling convention.
++TEXT runtime·mstart_stub(SB),NOSPLIT,$144
++	// R0 points to the m.
++	// We are already on m's g0 stack.
++
++	// Save callee-save registers.
++	SAVE_R19_TO_R28(8)
++	SAVE_F8_TO_F15(88)
++
++	MOVD	m_g0(R0), g
++	BL	runtime·save_g(SB)
++
++	BL	runtime·mstart(SB)
++
++	// Restore callee-save registers.
++	RESTORE_R19_TO_R28(8)
++	RESTORE_F8_TO_F15(88)
++
++	// Go is all done with this OS thread; nobody joins it.
++	MOVD	$0, R0
++	RET
++
++TEXT runtime·sigfwd(SB),NOSPLIT,$0-32
++	MOVW	sig+8(FP), R0
++	MOVD	info+16(FP), R1
++	MOVD	ctx+24(FP), R2
++	MOVD	fn+0(FP), R11
++	BL	(R11)
++	RET
++
++TEXT runtime·sigtramp(SB),NOSPLIT|TOPFRAME,$192
++	// Save callee-save registers in the case of signal forwarding.
++	// Please refer to https://golang.org/issue/31827 .
++	SAVE_R19_TO_R28(8*4)
++	SAVE_F8_TO_F15(8*14)
++
++	// If called from an external code context, g will not be set.
++	// Save R0, since runtime·load_g will clobber it.
++	MOVW	R0, 8(RSP)		// signum
++	BL	runtime·load_g(SB)
++
++	// Restore signum to R0.
++	MOVW	8(RSP), R0
++	// R1 and R2 already contain info and ctx, respectively.
++	BL	runtime·sigtrampgo<ABIInternal>(SB)
++
++	// Restore callee-save registers.
++	RESTORE_R19_TO_R28(8*4)
++	RESTORE_F8_TO_F15(8*14)
++
++	RET
++
++// The trampolines below are called with asmcgocall (libcCall).
++// A pointer to the Go argument struct is passed in R0; a single
++// int32 result, if any, is returned in R0.
++
++TEXT runtime·pthread_attr_init_trampoline(SB),NOSPLIT,$0
++	MOVD	0(R0), R0		// arg 1 - attr
++	CALL	libc_pthread_attr_init(SB)
++	RET
++
++TEXT runtime·pthread_attr_destroy_trampoline(SB),NOSPLIT,$0
++	MOVD	0(R0), R0		// arg 1 - attr
++	CALL	libc_pthread_attr_destroy(SB)
++	RET
++
++TEXT runtime·pthread_attr_getstacksize_trampoline(SB),NOSPLIT,$0
++	MOVD	8(R0), R1		// arg 2 - size
++	MOVD	0(R0), R0		// arg 1 - attr
++	CALL	libc_pthread_attr_getstacksize(SB)
++	RET
++
++TEXT runtime·pthread_attr_setdetachstate_trampoline(SB),NOSPLIT,$0
++	MOVW	8(R0), R1		// arg 2 - state
++	MOVD	0(R0), R0		// arg 1 - attr
++	CALL	libc_pthread_attr_setdetachstate(SB)
++	RET
++
++TEXT runtime·pthread_create_trampoline(SB),NOSPLIT,$0
++	MOVD	0(R0), R1		// arg 2 - attr
++	MOVD	8(R0), R2		// arg 3 - start
++	MOVD	16(R0), R3		// arg 4 - arg
++	SUB	$16, RSP
++	MOVD	RSP, R0			// arg 1 - &threadid (discarded)
++	CALL	libc_pthread_create(SB)
++	ADD	$16, RSP
++	RET
++
++TEXT runtime·pthread_self_trampoline(SB),NOSPLIT,$0
++	MOVD	R0, R19			// pointer to result
++	CALL	libc_pthread_self(SB)
++	MOVW	R0, 0(R19)
++	RET
++
++TEXT runtime·pthread_kill_trampoline(SB),NOSPLIT,$0
++	MOVW	4(R0), R1		// arg 2 - signal
++	MOVW	0(R0), R0		// arg 1 - thread
++	CALL	libc_pthread_kill(SB)
++	RET
++
++TEXT runtime·sem_init_trampoline(SB),NOSPLIT,$0
++	MOVWU	8(R0), R1		// arg 2 - pshared
++	MOVWU	12(R0), R2		// arg 3 - value
++	MOVD	0(R0), R0		// arg 1 - sem
++	CALL	libc_sem_init(SB)
++	RET
++
++TEXT runtime·sem_destroy_trampoline(SB),NOSPLIT,$0
++	MOVD	0(R0), R0		// arg 1 - sem
++	CALL	libc_sem_destroy(SB)
++	RET
++
++TEXT runtime·sem_post_trampoline(SB),NOSPLIT,$0
++	MOVD	0(R0), R0		// arg 1 - sem
++	CALL	libc_sem_post(SB)
++	RET
++
++// Returns 0 or a positive errno. A nil abstime waits without a deadline.
++TEXT runtime·sem_clockwait_trampoline(SB),NOSPLIT,$0
++	MOVW	8(R0), R1		// arg 2 - clock
++	MOVD	16(R0), R2		// arg 3 - abstime
++	MOVD	0(R0), R0		// arg 1 - sem
++	CBNZ	R2, timed
++	CALL	libc_sem_wait(SB)
++	B	check
++timed:
++	CALL	libc_sem_clockwait(SB)
++check:
++	CMPW	$-1, R0
++	BNE	done
++	CALL	libc___get_errno_ptr(SB)
++	MOVW	(R0), R0		// errno
++	RET
++done:
++	MOVD	$0, R0
++	RET
++
++TEXT runtime·sched_yield_trampoline(SB),NOSPLIT,$0
++	CALL	libc_SchedYield(SB)
++	RET
++
++TEXT runtime·exit_trampoline(SB),NOSPLIT,$0
++	MOVW	0(R0), R0		// arg 1 - status
++	CALL	libc_exit(SB)
++	MOVD	$0, R0			// crash on failure
++	MOVD	R0, (R0)
++	RET
++
++TEXT runtime·raiseproc_trampoline(SB),NOSPLIT,$0
++	MOVD	R0, R19			// pointer to args
++	CALL	libc_getpid(SB)		// arg 1 - pid
++	MOVW	0(R19), R1		// arg 2 - signal
++	CALL	libc_kill(SB)
++	RET
++
++TEXT runtime·mmap_trampoline(SB),NOSPLIT,$0
++	MOVD	R0, R19			// pointer to args
++	MOVD	0(R19), R0		// arg 1 - addr
++	MOVD	8(R19), R1		// arg 2 - len
++	MOVW	16(R19), R2		// arg 3 - prot
++	MOVW	20(R19), R3		// arg 4 - flags
++	MOVW	24(R19), R4		// arg 5 - fd
++	MOVWU	28(R19), R5		// arg 6 - offset
++	CALL	libc_mmap(SB)
++	MOVD	$0, R1
++	CMP	$-1, R0			// MAP_FAILED
++	BNE	noerr
++	CALL	libc___get_errno_ptr(SB)
++	MOVW	(R0), R1		// errno
++	MOVD	$0, R0
++noerr:
++	MOVD	R0, 32(R19)
++	MOVD	R1, 40(R19)
++	RET
++
++TEXT runtime·munmap_trampoline(SB),NOSPLIT,$0
++	MOVD	8(R0), R1		// arg 2 - len
++	MOVD	0(R0), R0		// arg 1 - addr
++	CALL	libc_munmap(SB)
++	CMP	$-1, R0
++	BNE	3(PC)
++	MOVD	$0, R0			// crash on failure
++	MOVD	R0, (R0)
++	RET
++
++TEXT runtime·open_trampoline(SB),NOSPLIT,$0
++	MOVW	8(R0), R1		// arg 2 - flags
++	MOVW	12(R0), R2		// arg 3 - mode
++	MOVD	0(R0), R0		// arg 1 - path
++	CALL	libc_open(SB)
++	RET
++
++TEXT runtime·close_trampoline(SB),NOSPLIT,$0
++	MOVW	0(R0), R0		// arg 1 - fd
++	CALL	libc_close(SB)
++	RET
++
++TEXT runtime·read_trampoline(SB),NOSPLIT,$0
++	MOVD	8(R0), R1		// arg 2 - buf
++	MOVW	16(R0), R2		// arg 3 - count
++	MOVW	0(R0), R0		// arg 1 - fd
++	CALL	libc_read(SB)
++	CMP	$-1, R0
++	BNE	noerr
++	CALL	libc___get_errno_ptr(SB)
++	MOVW	(R0), R0		// errno
++	NEG	R0, R0			// caller expects negative errno value
++noerr:
++	RET
++
++TEXT runtime·write_trampoline(SB),NOSPLIT,$0
++	MOVD	8(R0), R1		// arg 2 - buf
++	MOVW	16(R0), R2		// arg 3 - count
++	MOVW	0(R0), R0		// arg 1 - fd
++	CALL	libc_write(SB)
++	CMP	$-1, R0
++	BNE	noerr
++	CALL	libc___get_errno_ptr(SB)
++	MOVW	(R0), R0		// errno
++	NEG	R0, R0			// caller expects negative errno value
++noerr:
++	RET
++
++TEXT runtime·pipe2_trampoline(SB),NOSPLIT,$0
++	MOVW	8(R0), R1		// arg 2 - flags
++	MOVD	0(R0), R0		// arg 1 - filedes
++	CALL	libc_pipe2(SB)
++	CMP	$-1, R0
++	BNE	noerr
++	CALL	libc___get_errno_ptr(SB)
++	MOVW	(R0), R0		// errno
++	NEG	R0, R0			// caller expects negative errno value
++noerr:
++	RET
++
++TEXT runtime·setitimer_trampoline(SB),NOSPLIT,$0
++	MOVD	8(R0), R1		// arg 2 - new
++	MOVD	16(R0), R2		// arg 3 - old
++	MOVW	0(R0), R0		// arg 1 - which
++	CALL	libc_setitimer(SB)
++	RET
++
++TEXT runtime·usleep_trampoline(SB),NOSPLIT,$0
++	MOVWU	0(R0), R0		// arg 1 - usec
++	CALL	libc_usleep(SB)
++	RET
++
++TEXT runtime·sysconf_trampoline(SB),NOSPLIT,$0
++	MOVD	R0, R19			// pointer to args
++	MOVW	0(R19), R0		// arg 1 - name
++	CALL	libc_sysconf(SB)
++	MOVD	R0, 8(R19)		// result
++	RET
++
++TEXT runtime·fcntl_trampoline(SB),NOSPLIT,$0
++	MOVD	R0, R19			// pointer to args
++	MOVW	0(R19), R0		// arg 1 - fd
++	MOVW	4(R19), R1		// arg 2 - cmd
++	MOVW	8(R19), R2		// arg 3 - arg
++	CALL	libc_fcntl(SB)
++	MOVD	$0, R1
++	CMP	$-1, R0
++	BNE	noerr
++	CALL	libc___get_errno_ptr(SB)
++	MOVW	(R0), R1
++	MOVW	$-1, R0
++noerr:
++	MOVW	R0, 12(R19)
++	MOVW	R1, 16(R19)
++	RET
++
++TEXT runtime·clock_gettime_trampoline(SB),NOSPLIT,$0
++	MOVD	8(R0), R1		// arg 2 - tp
++	MOVW	0(R0), R0		// arg 1 - clock_id
++	CALL	libc_clock_gettime(SB)
++	CMP	$-1, R0
++	BNE	noerr
++	CALL	libc___get_errno_ptr(SB)
++	MOVW	(R0), R0		// errno
++	NEG	R0, R0			// caller expects negative errno value
++noerr:
++	RET
++
++TEXT runtime·poll_trampoline(SB),NOSPLIT,$0
++	MOVWU	8(R0), R1		// arg 2 - nfds
++	MOVW	12(R0), R2		// arg 3 - timeout
++	MOVD	0(R0), R0		// arg 1 - fds
++	CALL	libc_poll(SB)
++	CMP	$-1, R0
++	BNE	noerr
++	CALL	libc___get_errno_ptr(SB)
++	MOVW	(R0), R0		// errno
++	NEG	R0, R0			// caller expects negative errno value
++noerr:
++	RET
++
++TEXT runtime·sigaction_trampoline(SB),NOSPLIT,$0
++	MOVD	8(R0), R1		// arg 2 - new
++	MOVD	16(R0), R2		// arg 3 - old
++	MOVW	0(R0), R0		// arg 1 - sig
++	CALL	libc_sigaction(SB)
++	CMP	$-1, R0
++	BNE	3(PC)
++	MOVD	$0, R0			// crash on failure
++	MOVD	R0, (R0)
++	RET
++
++TEXT runtime·sigprocmask_trampoline(SB),NOSPLIT,$0
++	MOVD	8(R0), R1		// arg 2 - new
++	MOVD	16(R0), R2		// arg 3 - old
++	MOVW	0(R0), R0		// arg 1 - how
++	CALL	libc_pthread_sigmask(SB)
++	CBZ	R0, 3(PC)		// pthread_sigmask returns an errno, not -1
++	MOVD	$0, R0			// crash on failure
++	MOVD	R0, (R0)
++	RET
++
++TEXT runtime·sigaltstack_trampoline(SB),NOSPLIT,$0
++	MOVD	8(R0), R1		// arg 2 - old
++	MOVD	0(R0), R0		// arg 1 - new
++	CALL	libc_sigaltstack(SB)
++	CMP	$-1, R0
++	BNE	3(PC)
++	MOVD	$0, R0			// crash on failure
++	MOVD	R0, (R0)
++	RET
++
++TEXT runtime·getuid_trampoline(SB),NOSPLIT,$0
++	MOVD	R0, R19
++	CALL	libc_getuid(SB)
++	MOVW	R0, 0(R19)
++	RET
++
++TEXT runtime·geteuid_trampoline(SB),NOSPLIT,$0
++	MOVD	R0, R19
++	CALL	libc_geteuid(SB)
++	MOVW	R0, 0(R19)
++	RET
++
++TEXT runtime·getgid_trampoline(SB),NOSPLIT,$0
++	MOVD	R0, R19
++	CALL	libc_getgid(SB)
++	MOVW	R0, 0(R19)
++	RET
++
++TEXT runtime·getegid_trampoline(SB),NOSPLIT,$0
++	MOVD	R0, R19
++	CALL	libc_getegid(SB)
++	MOVW	R0, 0(R19)
++	RET
+diff --git a/src/runtime/timestub2.go b/src/runtime/timestub2.go
+index 336bac4..76ccce6 100644
+--- a/src/runtime/timestub2.go
++++ b/src/runtime/timestub2.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !freebsd && !openbsd && !solaris && !wasip1 && !windows && !(linux && amd64) && !plan9
++//go:build !aix && !darwin && !freebsd && !openbsd && !qnx && !solaris && !wasip1 && !windows && !(linux && amd64) && !plan9
+ 
+ package runtime
+ 
+diff --git a/src/runtime/tls_arm64.h b/src/runtime/tls_arm64.h
+index 3aa8c63..26702a4 100644
+--- a/src/runtime/tls_arm64.h
++++ b/src/runtime/tls_arm64.h
+@@ -36,6 +36,10 @@
+ #define MRS_TPIDR_R0 WORD $0xd53bd040 // MRS TPIDR_EL0, R0
+ #endif
+ 
++#ifdef GOOS_qnx
++#define MRS_TPIDR_R0 WORD $0xd53bd040 // MRS TPIDR_EL0, R0
++#endif
++
+ #ifdef GOOS_windows
+ #define TLS_windows
+ #endif
+diff --git a/src/runtime/tls_arm64.s b/src/runtime/tls_arm64.s
+index 52b3e8f..40e2861 100644
+--- a/src/runtime/tls_arm64.s
++++ b/src/runtime/tls_arm64.s
+@@ -11,11 +11,13 @@
+ TEXT runtime·load_g(SB),NOSPLIT,$0
+ #ifndef GOOS_darwin
+ #ifndef GOOS_openbsd
++#ifndef GOOS_qnx
+ #ifndef GOOS_windows
+ 	MOVB	runtime·iscgo(SB), R0
+ 	CBZ	R0, nocgo
+ #endif
+ #endif
++#endif
+ #endif
+ 
+ 	MRS_TPIDR_R0
+@@ -32,11 +34,13 @@ nocgo:
+ TEXT runtime·save_g(SB),NOSPLIT,$0
+ #ifndef GOOS_darwin
+ #ifndef GOOS_openbsd
++#ifndef GOOS_qnx
+ #ifndef GOOS_windows
+ 	MOVB	runtime·iscgo(SB), R0
+ 	CBZ	R0, nocgo
+ #endif
+ #endif
++#endif
+ #endif
+ 
+ 	MRS_TPIDR_R0
+-- 
+2.50.1 (Apple Git-155)
+

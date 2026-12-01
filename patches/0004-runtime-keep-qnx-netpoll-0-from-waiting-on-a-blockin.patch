@@ -1,0 +1,63 @@
+From d98ccd6918683536da966c19e45e745a971535e3 Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 03:40:43 -0500
+Subject: [PATCH 4/9] runtime: keep qnx netpoll(0) from waiting on a blocking
+ poll
+
+A blocking netpoll holds mtxset for the whole poll(2) call, and
+netpoll(0) took the same lock, so a non-blocking poll could wait until
+some descriptor became ready. startTheWorldWithSema calls netpoll(0),
+so a goroutine parked on an idle descriptor stopped the GC.
+
+Record when a blocking poll owns the descriptor set and let netpoll(0)
+return at once in that case: the blocking poll reports any readiness
+itself. The flag is only set with mtxpoll held, so a non-blocking poll
+holding mtxpoll can trust a false value. Unlike netpoll_aix.go, which
+never polls for delay == 0, sysmon can still find ready descriptors
+while every P is busy.
+---
+ src/runtime/netpoll_qnx.go | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/runtime/netpoll_qnx.go b/src/runtime/netpoll_qnx.go
+index 3609235..ffa6af5 100644
+--- a/src/runtime/netpoll_qnx.go
++++ b/src/runtime/netpoll_qnx.go
+@@ -23,6 +23,11 @@ var (
+ 	pendingUpdates int32
+ 
+ 	netpollWakeSig atomic.Uint32 // used to avoid duplicate calls of netpollBreak
++
++	// netpollBlocked is set while a blocking poll holds mtxset. It is only
++	// set with mtxpoll held, so a non-blocking poll holding mtxpoll can trust
++	// a false value: no blocking poll can start until mtxpoll is released.
++	netpollBlocked atomic.Bool
+ )
+ 
+ func netpollinit() {
+@@ -144,11 +149,22 @@ func netpoll(delay int64) (gList, int32) {
+ 	}
+ retry:
+ 	lock(&mtxpoll)
++	if delay == 0 && netpollBlocked.Load() {
++		// A blocking poll owns the descriptor set and will report any
++		// readiness itself. Waiting for mtxset here could wait forever, and
++		// startTheWorldWithSema calls netpoll(0).
++		unlock(&mtxpoll)
++		return gList{}, 0
++	}
+ 	lock(&mtxset)
++	if delay != 0 {
++		netpollBlocked.Store(true)
++	}
+ 	pendingUpdates = 0
+ 	unlock(&mtxpoll)
+ 
+ 	n := poll(&pfds[0], uint32(len(pfds)), timeout)
++	netpollBlocked.Store(false)
+ 	if n < 0 {
+ 		if n != -_EINTR {
+ 			println("runtime: poll errno=", -n, " len(pfds)=", len(pfds))
+-- 
+2.50.1 (Apple Git-155)
+

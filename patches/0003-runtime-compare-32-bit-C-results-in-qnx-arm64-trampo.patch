@@ -1,0 +1,87 @@
+From cde5aee768543f0dcba1177bcea43f7f5bef7f2a Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 03:40:43 -0500
+Subject: [PATCH 3/9] runtime: compare 32-bit C results in qnx/arm64
+ trampolines
+
+AAPCS64 returns a C int in W0 and leaves the upper half of X0
+unspecified. The fcntl, poll, pipe2, clock_gettime, munmap, sigaction
+and sigaltstack trampolines compared all of X0 against -1, so a failing
+call could be taken as a success: fcntl(-1) reported errno 0 and an
+interrupted poll returned -1 instead of -EINTR, which netpoll treats as
+fatal. Compare the low 32 bits, as sem_clockwait already did. mmap
+(pointer) and read/write (ssize_t) keep the 64-bit comparison.
+---
+ src/runtime/sys_qnx_arm64.s | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/src/runtime/sys_qnx_arm64.s b/src/runtime/sys_qnx_arm64.s
+index d673cdd..ea79ef0 100644
+--- a/src/runtime/sys_qnx_arm64.s
++++ b/src/runtime/sys_qnx_arm64.s
+@@ -192,7 +192,7 @@ TEXT runtime·munmap_trampoline(SB),NOSPLIT,$0
+ 	MOVD	8(R0), R1		// arg 2 - len
+ 	MOVD	0(R0), R0		// arg 1 - addr
+ 	CALL	libc_munmap(SB)
+-	CMP	$-1, R0
++	CMPW	$-1, R0
+ 	BNE	3(PC)
+ 	MOVD	$0, R0			// crash on failure
+ 	MOVD	R0, (R0)
+@@ -240,7 +240,7 @@ TEXT runtime·pipe2_trampoline(SB),NOSPLIT,$0
+ 	MOVW	8(R0), R1		// arg 2 - flags
+ 	MOVD	0(R0), R0		// arg 1 - filedes
+ 	CALL	libc_pipe2(SB)
+-	CMP	$-1, R0
++	CMPW	$-1, R0
+ 	BNE	noerr
+ 	CALL	libc___get_errno_ptr(SB)
+ 	MOVW	(R0), R0		// errno
+@@ -274,7 +274,7 @@ TEXT runtime·fcntl_trampoline(SB),NOSPLIT,$0
+ 	MOVW	8(R19), R2		// arg 3 - arg
+ 	CALL	libc_fcntl(SB)
+ 	MOVD	$0, R1
+-	CMP	$-1, R0
++	CMPW	$-1, R0
+ 	BNE	noerr
+ 	CALL	libc___get_errno_ptr(SB)
+ 	MOVW	(R0), R1
+@@ -288,7 +288,7 @@ TEXT runtime·clock_gettime_trampoline(SB),NOSPLIT,$0
+ 	MOVD	8(R0), R1		// arg 2 - tp
+ 	MOVW	0(R0), R0		// arg 1 - clock_id
+ 	CALL	libc_clock_gettime(SB)
+-	CMP	$-1, R0
++	CMPW	$-1, R0
+ 	BNE	noerr
+ 	CALL	libc___get_errno_ptr(SB)
+ 	MOVW	(R0), R0		// errno
+@@ -301,7 +301,7 @@ TEXT runtime·poll_trampoline(SB),NOSPLIT,$0
+ 	MOVW	12(R0), R2		// arg 3 - timeout
+ 	MOVD	0(R0), R0		// arg 1 - fds
+ 	CALL	libc_poll(SB)
+-	CMP	$-1, R0
++	CMPW	$-1, R0
+ 	BNE	noerr
+ 	CALL	libc___get_errno_ptr(SB)
+ 	MOVW	(R0), R0		// errno
+@@ -314,7 +314,7 @@ TEXT runtime·sigaction_trampoline(SB),NOSPLIT,$0
+ 	MOVD	16(R0), R2		// arg 3 - old
+ 	MOVW	0(R0), R0		// arg 1 - sig
+ 	CALL	libc_sigaction(SB)
+-	CMP	$-1, R0
++	CMPW	$-1, R0
+ 	BNE	3(PC)
+ 	MOVD	$0, R0			// crash on failure
+ 	MOVD	R0, (R0)
+@@ -334,7 +334,7 @@ TEXT runtime·sigaltstack_trampoline(SB),NOSPLIT,$0
+ 	MOVD	8(R0), R1		// arg 2 - old
+ 	MOVD	0(R0), R0		// arg 1 - new
+ 	CALL	libc_sigaltstack(SB)
+-	CMP	$-1, R0
++	CMPW	$-1, R0
+ 	BNE	3(PC)
+ 	MOVD	$0, R0			// crash on failure
+ 	MOVD	R0, (R0)
+-- 
+2.50.1 (Apple Git-155)
+

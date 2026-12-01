@@ -1,0 +1,47 @@
+From 26d7e37b7e55e677a304323f8d759403778946ea Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:20:15 -0500
+Subject: [PATCH 9/9] runtime: name the missing ability when qnx denies
+ MAP_FIXED
+
+The heap relies on MAP_FIXED, which a QNX security policy can withhold
+through PROCMGR_AID_MAP_FIXED. Say so instead of only reporting that the
+mapping failed.
+---
+ src/runtime/mem_qnx.go | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/runtime/mem_qnx.go b/src/runtime/mem_qnx.go
+index ca6b8a2..c733263 100644
+--- a/src/runtime/mem_qnx.go
++++ b/src/runtime/mem_qnx.go
+@@ -39,10 +39,18 @@ func remap(v unsafe.Pointer, n uintptr, prot int32) {
+ 	}
+ 	if p != v || err != 0 {
+ 		print("runtime: mmap(", v, ", ", n, ", ", prot, ") returned ", p, ", ", err, "\n")
++		mapFixedDenied(err)
+ 		throw("runtime: cannot remap pages in arena address space")
+ 	}
+ }
+ 
++// The Go heap needs MAP_FIXED, which a QNX security policy can withhold.
++func mapFixedDenied(err int) {
++	if err == _EPERM {
++		print("runtime: MAP_FIXED was denied; the process needs the PROCMGR_AID_MAP_FIXED ability\n")
++	}
++}
++
+ func sysHugePageOS(v unsafe.Pointer, n uintptr) {
+ }
+ 
+@@ -78,6 +86,7 @@ func sysMapOS(v unsafe.Pointer, n uintptr, _ string) {
+ 	p, err := mmap(v, n, _PROT_NONE, _MAP_ANON|_MAP_FIXED|_MAP_PRIVATE, -1, 0)
+ 	if p != v || err != 0 {
+ 		print("runtime: mmap(", v, ", ", n, ") returned ", p, ", ", err, "\n")
++		mapFixedDenied(err)
+ 		throw("runtime: cannot map pages in arena address space")
+ 	}
+ }
+-- 
+2.50.1 (Apple Git-155)
+

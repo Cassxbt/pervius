@@ -1,0 +1,305 @@
+From ee2a4fcfcf32bcb72786520de75be933969373ab Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 03:40:43 -0500
+Subject: [PATCH 6/9] runtime: profile qnx/arm64 with per-thread CPU-time
+ timers
+
+QNX 8 rejects setitimer(ITIMER_PROF) with EINVAL, so CPU profiles had
+no samples. A process CPU-time timer would signal an arbitrary, usually
+idle, thread. Give each M a CLOCK_THREAD_CPUTIME_ID timer that signals
+that thread, as os_linux.go does, and delete it when the M exits.
+
+QNX orders itimerspec as it_value, it_interval. Layout checks now cover
+every size and offset that port/gen/mkdefs.c prints and the runtime uses.
+---
+ src/runtime/defs_qnx_arm64.go | 48 +++++++++++++++++++++++++++--
+ src/runtime/os_qnx.go         | 57 ++++++++++++++++++++++++++++++++++-
+ src/runtime/sys_qnx.go        | 32 ++++++++++++++++++++
+ src/runtime/sys_qnx_arm64.s   | 42 ++++++++++++++++++++++++++
+ 4 files changed, 176 insertions(+), 3 deletions(-)
+
+diff --git a/src/runtime/defs_qnx_arm64.go b/src/runtime/defs_qnx_arm64.go
+index 0d24acd..a0e6a13 100644
+--- a/src/runtime/defs_qnx_arm64.go
++++ b/src/runtime/defs_qnx_arm64.go
+@@ -55,6 +55,8 @@ const (
+ 	_PTHREAD_CREATE_JOINABLE = 0
+ 	_CLOCK_REALTIME          = 0
+ 	_CLOCK_MONOTONIC         = 0x2
++	_CLOCK_THREAD_CPUTIME_ID = 0x4
++	_SIGEV_SIGNAL_THREAD     = 0x3
+ 	_ITIMER_REAL             = 0
+ 	_ITIMER_VIRTUAL          = 0x1
+ 	_ITIMER_PROF             = 0x2
+@@ -194,6 +196,23 @@ type itimerval struct {
+ 	it_value    timeval
+ }
+ 
++// QNX orders it_value before it_interval, unlike Linux.
++type itimerspec struct {
++	it_value    timespec
++	it_interval timespec
++}
++
++type sigevent struct {
++	notify   int32
++	_        int32
++	signo    int32 // union with coid, id, notify_function, addr, handle
++	_        int32
++	value    uintptr
++	code     int16
++	priority int16
++	_        int32
++}
++
+ type pollfd struct {
+ 	fd      int32
+ 	events  int16
+@@ -204,18 +223,43 @@ type pthread int32
+ type pthreadattr [104]byte
+ type semt [8]byte
+ 
+-// Compile-time checks of the layouts printed by mkdefs.
++// Compile-time checks of every size and offset printed by mkdefs that the
++// runtime uses. Each line fails to compile if its value is wrong.
+ const (
++	_ = -uintptr(unsafe.Sizeof(sigset(0)) ^ 8)
+ 	_ = -uintptr(unsafe.Sizeof(sigactiont{}) ^ 24)
++	_ = -uintptr(unsafe.Offsetof(sigactiont{}.sa_flags) ^ 8)
+ 	_ = -uintptr(unsafe.Offsetof(sigactiont{}.sa_mask) ^ 16)
+ 	_ = -uintptr(unsafe.Sizeof(siginfo{}) ^ 48)
++	_ = -uintptr(unsafe.Offsetof(siginfo{}.si_code) ^ 4)
++	_ = -uintptr(unsafe.Offsetof(siginfo{}.si_errno) ^ 8)
+ 	_ = -uintptr(unsafe.Offsetof(siginfo{}.si_addr) ^ 32)
+ 	_ = -uintptr(unsafe.Sizeof(stackt{}) ^ 24)
++	_ = -uintptr(unsafe.Offsetof(stackt{}.ss_size) ^ 8)
++	_ = -uintptr(unsafe.Offsetof(stackt{}.ss_flags) ^ 16)
+ 	_ = -uintptr(unsafe.Sizeof(ucontext{}) ^ 848)
++	_ = -uintptr(unsafe.Offsetof(ucontext{}.uc_sigmask) ^ 8)
++	_ = -uintptr(unsafe.Offsetof(ucontext{}.uc_stack) ^ 16)
+ 	_ = -uintptr(unsafe.Offsetof(ucontext{}.uc_mcontext) ^ 48)
+-	_ = -uintptr(unsafe.Offsetof(cpuregs{}.elr) ^ 256)
+ 	_ = -uintptr(unsafe.Sizeof(mcontext{}) ^ 800)
++	_ = -uintptr(unsafe.Sizeof(cpuregs{}) ^ 272)
++	_ = -uintptr(unsafe.Offsetof(cpuregs{}.elr) ^ 256)
++	_ = -uintptr(unsafe.Offsetof(cpuregs{}.pstate) ^ 264)
++	_ = -uintptr(unsafe.Sizeof(timespec{}) ^ 16)
++	_ = -uintptr(unsafe.Offsetof(timespec{}.tv_nsec) ^ 8)
+ 	_ = -uintptr(unsafe.Sizeof(timeval{}) ^ 16)
++	_ = -uintptr(unsafe.Offsetof(timeval{}.tv_usec) ^ 8)
+ 	_ = -uintptr(unsafe.Sizeof(itimerval{}) ^ 32)
++	_ = -uintptr(unsafe.Sizeof(itimerspec{}) ^ 32)
++	_ = -uintptr(unsafe.Offsetof(itimerspec{}.it_interval) ^ 16)
++	_ = -uintptr(unsafe.Sizeof(sigevent{}) ^ 32)
++	_ = -uintptr(unsafe.Offsetof(sigevent{}.signo) ^ 8)
++	_ = -uintptr(unsafe.Offsetof(sigevent{}.value) ^ 16)
++	_ = -uintptr(unsafe.Offsetof(sigevent{}.code) ^ 24)
+ 	_ = -uintptr(unsafe.Sizeof(pollfd{}) ^ 8)
++	_ = -uintptr(unsafe.Offsetof(pollfd{}.events) ^ 4)
++	_ = -uintptr(unsafe.Offsetof(pollfd{}.revents) ^ 6)
++	_ = -uintptr(unsafe.Sizeof(pthread(0)) ^ 4)
++	_ = -uintptr(unsafe.Sizeof(pthreadattr{}) ^ 104)
++	_ = -uintptr(unsafe.Sizeof(semt{}) ^ 8)
+ )
+diff --git a/src/runtime/os_qnx.go b/src/runtime/os_qnx.go
+index c9af7f2..69088de 100644
+--- a/src/runtime/os_qnx.go
++++ b/src/runtime/os_qnx.go
+@@ -6,6 +6,7 @@ package runtime
+ 
+ import (
+ 	"internal/abi"
++	"internal/runtime/atomic"
+ 	"unsafe"
+ )
+ 
+@@ -14,6 +15,11 @@ type mOS struct {
+ 	// so semawakeup may be called from a signal handler.
+ 	sem         semt
+ 	initialized bool
++
++	// profileTimer is this thread's CPU-time profiling timer, valid while
++	// profileTimerValid is true. Only this thread changes them.
++	profileTimer      int32
++	profileTimerValid atomic.Bool
+ }
+ 
+ var sigset_all = ^sigset(0)
+@@ -176,6 +182,10 @@ func unminit() {
+ //
+ //go:nowritebarrierrec
+ func mdestroy(mp *m) {
++	if mp.profileTimerValid.Load() {
++		mp.profileTimerValid.Store(false)
++		timer_delete(mp.profileTimer)
++	}
+ 	if mp.initialized {
+ 		sem_destroy(&mp.sem)
+ 		mp.initialized = false
+@@ -232,14 +242,59 @@ func sigdelset(mask *sigset, i int) {
+ func (c *sigctxt) fixsigcode(sig uint32) {
+ }
+ 
++// QNX 8 rejects setitimer(ITIMER_PROF) with EINVAL, so the process-wide
++// timer started here never fires; it is kept for the SIGPROF handler setup.
++// Samples come from the per-thread timers in setThreadCPUProfiler. Threads
++// without an M have no timer, which only matters once cgo exists.
+ func setProcessCPUProfiler(hz int32) {
+ 	setProcessCPUProfilerTimer(hz)
+ }
+ 
++// setThreadCPUProfiler runs on the thread it configures. Each thread gets a
++// timer on its own CPU-time clock that signals that thread, so a sample is
++// charged to the thread that used the CPU (a process CPU-time timer on QNX
++// signals an arbitrary, often idle, thread). Follows os_linux.go.
+ func setThreadCPUProfiler(hz int32) {
+-	setThreadCPUProfilerHz(hz)
++	mp := getg().m
++	mp.profilehz = hz
++
++	if mp.profileTimerValid.Load() {
++		timerid := mp.profileTimer
++		mp.profileTimerValid.Store(false)
++		mp.profileTimer = 0
++		if err := timer_delete(timerid); err != 0 {
++			print("runtime: timer_delete(", timerid, ") errno=", err, "\n")
++			throw("timer_delete")
++		}
++	}
++	if hz == 0 {
++		return
++	}
++
++	// A random first expiry keeps short-lived and mostly idle threads from
++	// being under-sampled; see os_linux.go.
++	var spec itimerspec
++	spec.it_value.setNsec(1 + int64(cheaprandn(uint32(1e9/hz))))
++	spec.it_interval.setNsec(1e9 / int64(hz))
++
++	var sevp sigevent
++	sevp.notify = _SIGEV_SIGNAL_THREAD
++	sevp.signo = _SIGPROF
++	var timerid int32
++	if timer_create(_CLOCK_THREAD_CPUTIME_ID, &sevp, &timerid) != 0 {
++		// Like os_linux.go: profiling continues without this thread.
++		return
++	}
++	if err := timer_settime(timerid, 0, &spec, nil); err != 0 {
++		print("runtime: timer_settime(", timerid, ") errno=", err, "\n")
++		throw("timer_settime")
++	}
++	mp.profileTimer = timerid
++	mp.profileTimerValid.Store(true)
+ }
+ 
++// Every SIGPROF the runtime arms comes from a per-thread timer.
++//
+ //go:nosplit
+ func validSIGPROF(mp *m, c *sigctxt) bool {
+ 	return true
+diff --git a/src/runtime/sys_qnx.go b/src/runtime/sys_qnx.go
+index ba0f28f..bc1d3ae 100644
+--- a/src/runtime/sys_qnx.go
++++ b/src/runtime/sys_qnx.go
+@@ -221,6 +221,35 @@ func setitimer(mode int32, new, old *itimerval) {
+ }
+ func setitimer_trampoline()
+ 
++// The timer functions return 0 or a positive errno.
++
++//go:nosplit
++//go:cgo_unsafe_args
++func timer_create(clock int32, sevp *sigevent, timerid *int32) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(timer_create_trampoline)), unsafe.Pointer(&clock))
++	KeepAlive(sevp)
++	KeepAlive(timerid)
++	return ret
++}
++func timer_create_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func timer_settime(timerid int32, flags int32, new, old *itimerspec) int32 {
++	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(timer_settime_trampoline)), unsafe.Pointer(&timerid))
++	KeepAlive(new)
++	KeepAlive(old)
++	return ret
++}
++func timer_settime_trampoline()
++
++//go:nosplit
++//go:cgo_unsafe_args
++func timer_delete(timerid int32) int32 {
++	return libcCall(unsafe.Pointer(abi.FuncPCABI0(timer_delete_trampoline)), unsafe.Pointer(&timerid))
++}
++func timer_delete_trampoline()
++
+ //go:nosplit
+ //go:cgo_unsafe_args
+ func usleep(usec uint32) {
+@@ -393,6 +422,9 @@ func exitThread(wait *atomic.Uint32) {
+ //go:cgo_import_dynamic libc_write write "libc.so.6"
+ //go:cgo_import_dynamic libc_pipe2 pipe2 "libc.so.6"
+ //go:cgo_import_dynamic libc_setitimer setitimer "libc.so.6"
++//go:cgo_import_dynamic libc_timer_create timer_create "libc.so.6"
++//go:cgo_import_dynamic libc_timer_settime timer_settime "libc.so.6"
++//go:cgo_import_dynamic libc_timer_delete timer_delete "libc.so.6"
+ //go:cgo_import_dynamic libc_usleep usleep "libc.so.6"
+ //go:cgo_import_dynamic libc_sysconf sysconf "libc.so.6"
+ //go:cgo_import_dynamic libc_fcntl fcntl "libc.so.6"
+diff --git a/src/runtime/sys_qnx_arm64.s b/src/runtime/sys_qnx_arm64.s
+index ea79ef0..e45af6e 100644
+--- a/src/runtime/sys_qnx_arm64.s
++++ b/src/runtime/sys_qnx_arm64.s
+@@ -255,6 +255,48 @@ TEXT runtime·setitimer_trampoline(SB),NOSPLIT,$0
+ 	CALL	libc_setitimer(SB)
+ 	RET
+ 
++// The timer trampolines return 0 or a positive errno.
++TEXT runtime·timer_create_trampoline(SB),NOSPLIT,$0
++	MOVD	8(R0), R1		// arg 2 - sevp
++	MOVD	16(R0), R2		// arg 3 - timerid
++	MOVW	0(R0), R0		// arg 1 - clock
++	CALL	libc_timer_create(SB)
++	CMPW	$-1, R0
++	BNE	ok
++	CALL	libc___get_errno_ptr(SB)
++	MOVW	(R0), R0		// errno
++	RET
++ok:
++	MOVD	$0, R0
++	RET
++
++TEXT runtime·timer_settime_trampoline(SB),NOSPLIT,$0
++	MOVW	4(R0), R1		// arg 2 - flags
++	MOVD	8(R0), R2		// arg 3 - new
++	MOVD	16(R0), R3		// arg 4 - old
++	MOVW	0(R0), R0		// arg 1 - timerid
++	CALL	libc_timer_settime(SB)
++	CMPW	$-1, R0
++	BNE	ok
++	CALL	libc___get_errno_ptr(SB)
++	MOVW	(R0), R0		// errno
++	RET
++ok:
++	MOVD	$0, R0
++	RET
++
++TEXT runtime·timer_delete_trampoline(SB),NOSPLIT,$0
++	MOVW	0(R0), R0		// arg 1 - timerid
++	CALL	libc_timer_delete(SB)
++	CMPW	$-1, R0
++	BNE	ok
++	CALL	libc___get_errno_ptr(SB)
++	MOVW	(R0), R0		// errno
++	RET
++ok:
++	MOVD	$0, R0
++	RET
++
+ TEXT runtime·usleep_trampoline(SB),NOSPLIT,$0
+ 	MOVWU	0(R0), R0		// arg 1 - usec
+ 	CALL	libc_usleep(SB)
+-- 
+2.50.1 (Apple Git-155)
+

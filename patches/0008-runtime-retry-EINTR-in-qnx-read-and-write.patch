@@ -1,0 +1,47 @@
+From 589a2568221bddbde6a6c095aaeaaa6095290d8c Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:20:15 -0500
+Subject: [PATCH 8/9] runtime: retry EINTR in qnx read and write
+
+QNX has no SA_RESTART, so a signal can interrupt the runtime's own read
+and write calls. Fatal-error output could be cut short, and blocking
+reads failed with EINTR. Retry, as SA_RESTART does elsewhere.
+---
+ src/runtime/sys_qnx.go | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/runtime/sys_qnx.go b/src/runtime/sys_qnx.go
+index bc1d3ae..cca6f34 100644
+--- a/src/runtime/sys_qnx.go
++++ b/src/runtime/sys_qnx.go
+@@ -183,10 +183,17 @@ func closefd(fd int32) int32 {
+ }
+ func close_trampoline()
+ 
++// QNX has no SA_RESTART, so a signal can interrupt read and write with
++// EINTR. The runtime's callers (fatal-error output, the netpoll wakeup pipe,
++// /dev/urandom) expect restarted calls, as on Linux; retry here.
++//
+ //go:nosplit
+ //go:cgo_unsafe_args
+ func read(fd int32, p unsafe.Pointer, n int32) int32 {
+ 	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(read_trampoline)), unsafe.Pointer(&fd))
++	for ret == -_EINTR {
++		ret = libcCall(unsafe.Pointer(abi.FuncPCABI0(read_trampoline)), unsafe.Pointer(&fd))
++	}
+ 	KeepAlive(p)
+ 	return ret
+ }
+@@ -196,6 +203,9 @@ func read_trampoline()
+ //go:cgo_unsafe_args
+ func write1(fd uintptr, p unsafe.Pointer, n int32) int32 {
+ 	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(write_trampoline)), unsafe.Pointer(&fd))
++	for ret == -_EINTR {
++		ret = libcCall(unsafe.Pointer(abi.FuncPCABI0(write_trampoline)), unsafe.Pointer(&fd))
++	}
+ 	KeepAlive(p)
+ 	return ret
+ }
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,83 @@
+From 680e1dbeb7ce4ecc3c124885d9a0f3413f65e81a Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:20:15 -0500
+Subject: [PATCH 7/9] runtime: keep unwatched descriptors out of the qnx poll
+ set
+
+QNX's poll reports POLLHUP for a hung-up socket and POLLNVAL for a
+closed descriptor even when no events are requested. A descriptor that
+nobody waited on therefore made every blocking poll return at once, and
+the poller spun: about 1.7 CPU-seconds in every 3 idle seconds with one
+descriptor closed behind its back.
+
+Keep a descriptor's poll entry at fd -1, which poll ignores, until a
+waiter arms it, and drop it again once its events are reported.
+netpollclose now finds the entry by the pollDesc's fd.
+---
+ src/runtime/netpoll_qnx.go | 19 ++++++++++++++-----
+ 1 file changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/src/runtime/netpoll_qnx.go b/src/runtime/netpoll_qnx.go
+index ffa6af5..8fc232e 100644
+--- a/src/runtime/netpoll_qnx.go
++++ b/src/runtime/netpoll_qnx.go
+@@ -12,6 +12,10 @@ import (
+ // QNX 8 ships neither epoll nor kqueue, so the network poller is built on
+ // poll(2) with a wakeup pipe, following netpoll_aix.go. Descriptors are armed
+ // one-shot: netpoll clears an event after reporting it and netpollarm re-arms.
++// A descriptor nobody waits on is left out of the poll set (its fd is -1,
++// which poll ignores): poll reports POLLHUP, POLLERR and POLLNVAL even when
++// no events are requested, so a hung-up descriptor would otherwise make every
++// blocking poll return at once.
+ 
+ var (
+ 	pfds           []pollfd
+@@ -68,7 +72,7 @@ func netpollopen(fd uintptr, pd *pollDesc) int32 {
+ 
+ 	// mtxset protects against stale pollDescs, so pd.fdseq is not needed.
+ 	pd.user = uint32(len(pfds))
+-	pfds = append(pfds, pollfd{fd: int32(fd)})
++	pfds = append(pfds, pollfd{fd: -1})
+ 	pds = append(pds, pd)
+ 	unlock(&mtxset)
+ 	return 0
+@@ -81,8 +85,8 @@ func netpollclose(fd uintptr) int32 {
+ 	lock(&mtxset)
+ 	unlock(&mtxpoll)
+ 
+-	for i := 0; i < len(pfds); i++ {
+-		if pfds[i].fd == int32(fd) {
++	for i := 1; i < len(pds); i++ {
++		if pds[i].fd == fd {
+ 			pfds[i] = pfds[len(pfds)-1]
+ 			pfds = pfds[:len(pfds)-1]
+ 
+@@ -103,11 +107,13 @@ func netpollarm(pd *pollDesc, mode int) {
+ 	lock(&mtxset)
+ 	unlock(&mtxpoll)
+ 
++	pfd := &pfds[pd.user]
++	pfd.fd = int32(pd.fd)
+ 	switch mode {
+ 	case 'r':
+-		pfds[pd.user].events |= _POLLIN
++		pfd.events |= _POLLIN
+ 	case 'w':
+-		pfds[pd.user].events |= _POLLOUT
++		pfd.events |= _POLLOUT
+ 	}
+ 	unlock(&mtxset)
+ }
+@@ -216,6 +222,9 @@ retry:
+ 			delta += netpollready(&toRun, pds[i], mode)
+ 			n--
+ 		}
++		if pfd.events == 0 {
++			pfd.fd = -1
++		}
+ 	}
+ 	unlock(&mtxset)
+ 	return toRun, delta
+-- 
+2.50.1 (Apple Git-155)
+

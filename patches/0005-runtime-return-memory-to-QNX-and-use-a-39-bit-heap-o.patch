@@ -1,0 +1,104 @@
+From 6cea412673004bbcbe036d184b2156159ba43979 Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 03:40:43 -0500
+Subject: [PATCH 5/9] runtime: return memory to QNX and use a 39-bit heap on
+ qnx/arm64
+
+QNX 8 commits anonymous memory when it is mapped, not when it is first
+touched, and has no madvise. sysUnusedOS was a no-op, so the scavenger
+counted memory as released that the process still held. Released and
+Prepared memory now stay PROT_NONE, which gives the pages back, and
+sysUsedOS maps them read-write again.
+
+QNX also refuses user mappings at or above 1<<39 and commits read-only
+mappings too, so the 48-bit arena index pinned 32 MiB in every process.
+A 39-bit heap address space shrinks it to 64 KiB.
+---
+ src/runtime/malloc.go  |  9 ++++++++-
+ src/runtime/mem_qnx.go | 30 ++++++++++++++++++++++--------
+ 2 files changed, 30 insertions(+), 9 deletions(-)
+
+diff --git a/src/runtime/malloc.go b/src/runtime/malloc.go
+index 6a4ee5b..37296ae 100644
+--- a/src/runtime/malloc.go
++++ b/src/runtime/malloc.go
+@@ -209,8 +209,14 @@ const (
+ 	// TODO(mknyszek): Once iOS <14 is deprecated, promote ios/arm64
+ 	// to a 48-bit address space like every other arm64 platform.
+ 	//
++	// On qnx/arm64, user mappings stay below 1<<39 (QNX refuses
++	// higher hints), and QNX commits memory for every readable
++	// anonymous mapping, including the arena index that Linux backs
++	// lazily. With 48 bits that index alone pins 32 MiB per process;
++	// 39 bits shrinks it to 64 KiB.
++	//
+ 	// WebAssembly currently has a limit of 4GB linear memory.
+-	heapAddrBits = (_64bit*(1-goarch.IsWasm)*(1-goos.IsIos*goarch.IsArm64))*48 + (1-_64bit+goarch.IsWasm)*(32-(goarch.IsMips+goarch.IsMipsle)) + 40*goos.IsIos*goarch.IsArm64
++	heapAddrBits = (_64bit*(1-goarch.IsWasm)*(1-goos.IsIos*goarch.IsArm64)*(1-goos.IsQnx*goarch.IsArm64))*48 + (1-_64bit+goarch.IsWasm)*(32-(goarch.IsMips+goarch.IsMipsle)) + 40*goos.IsIos*goarch.IsArm64 + 39*goos.IsQnx*goarch.IsArm64
+ 
+ 	// maxAlloc is the maximum size of an allocation. On 64-bit,
+ 	// it's theoretically possible to allocate 1<<heapAddrBits bytes. On
+@@ -231,6 +237,7 @@ const (
+ 	//       */64-bit         48        64MB           1    4M (32MB)
+ 	// windows/64-bit         48         4MB          64    1M  (8MB)
+ 	//      ios/arm64         40         4MB           1  256K  (2MB)
++	//      qnx/arm64         39        64MB           1    8K (64KB)
+ 	//       */32-bit         32         4MB           1  1024  (4KB)
+ 	//     */mips(le)         31         4MB           1   512  (2KB)
+ 	//           wasm         32       512KB           1  8192 (64KB)
+diff --git a/src/runtime/mem_qnx.go b/src/runtime/mem_qnx.go
+index 31ef4b0..ca6b8a2 100644
+--- a/src/runtime/mem_qnx.go
++++ b/src/runtime/mem_qnx.go
+@@ -18,14 +18,29 @@ func sysAllocOS(n uintptr, _ string) unsafe.Pointer {
+ 	return v
+ }
+ 
+-// QNX 8 has no madvise. posix_madvise(POSIX_MADV_DISCARD_NP) returns success
+-// without discarding anything, so pages are not returned to the OS yet: the
+-// scavenger keeps them mapped and their contents intact. needZeroAfterSysUnusedOS
+-// still reports true, so the allocator never relies on released pages being zero.
++// QNX 8 commits anonymous memory when it is mapped, not when it is touched
++// (MAP_LAZY has no effect), and has no madvise. Released and Prepared memory
++// are therefore kept PROT_NONE, which returns the pages to the system, and
++// sysUsedOS maps them back read-write. Measured in probes/g2/memrelease.c.
+ func sysUnusedOS(v unsafe.Pointer, n uintptr) {
++	remap(v, n, _PROT_NONE)
+ }
+ 
++// The new mapping is zero-filled. Callers may pass a range that is only
++// partly released; its free pages carry no live data, so zeroing them is safe.
+ func sysUsedOS(v unsafe.Pointer, n uintptr) {
++	remap(v, n, _PROT_READ|_PROT_WRITE)
++}
++
++func remap(v unsafe.Pointer, n uintptr, prot int32) {
++	p, err := mmap(v, n, prot, _MAP_ANON|_MAP_FIXED|_MAP_PRIVATE, -1, 0)
++	if err == _ENOMEM {
++		throw("runtime: out of memory")
++	}
++	if p != v || err != 0 {
++		print("runtime: mmap(", v, ", ", n, ", ", prot, ") returned ", p, ", ", err, "\n")
++		throw("runtime: cannot remap pages in arena address space")
++	}
+ }
+ 
+ func sysHugePageOS(v unsafe.Pointer, n uintptr) {
+@@ -57,11 +72,10 @@ func sysReserveOS(v unsafe.Pointer, n uintptr, _ string) unsafe.Pointer {
+ 	return p
+ }
+ 
++// Prepared memory must not be accessed until sysUsed, so it stays PROT_NONE
++// and holds no physical memory.
+ func sysMapOS(v unsafe.Pointer, n uintptr, _ string) {
+-	p, err := mmap(v, n, _PROT_READ|_PROT_WRITE, _MAP_ANON|_MAP_FIXED|_MAP_PRIVATE, -1, 0)
+-	if err == _ENOMEM {
+-		throw("runtime: out of memory")
+-	}
++	p, err := mmap(v, n, _PROT_NONE, _MAP_ANON|_MAP_FIXED|_MAP_PRIVATE, -1, 0)
+ 	if p != v || err != 0 {
+ 		print("runtime: mmap(", v, ", ", n, ") returned ", p, ", ", err, "\n")
+ 		throw("runtime: cannot map pages in arena address space")
+-- 
+2.50.1 (Apple Git-155)
+
