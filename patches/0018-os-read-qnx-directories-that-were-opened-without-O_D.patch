@@ -1,0 +1,243 @@
+From e0a32013c69f15af6ba270e494320b13557d352e Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 03:38:14 -0500
+Subject: [PATCH] os: read qnx directories that were opened without O_DIRECTORY
+
+QNX's fdopendir and *at calls refuse a descriptor opened without
+O_DIRECTORY, which is how Open opens a directory. Reopen it by name with
+O_DIRECTORY when fdopendir refuses, accepting it only if it is the same
+directory, and stat entries relative to the DIR's own descriptor. As QNX
+entries carry no type, each entry is stat'ed once and that result is used
+for both its type and its FileInfo. _readdir_r now runs as a blocking
+call, so a slow resource manager does not hold a P.
+---
+ src/os/dir_qnx.go                 | 100 ++++++++++++++++++++++++------
+ src/syscall/linkname_qnx.go       |   3 +-
+ src/syscall/syscall_qnx.go        |   3 +-
+ src/syscall/zsyscall_qnx_arm64.go |  17 ++++-
+ src/syscall/zsyscall_qnx_arm64.s  |   2 +
+ 5 files changed, 102 insertions(+), 23 deletions(-)
+
+diff --git a/src/os/dir_qnx.go b/src/os/dir_qnx.go
+index 319ecf4..8537ac8 100644
+--- a/src/os/dir_qnx.go
++++ b/src/os/dir_qnx.go
+@@ -5,6 +5,7 @@
+ package os
+ 
+ import (
++	"internal/syscall/unix"
+ 	"io"
+ 	"runtime"
+ 	"syscall"
+@@ -17,6 +18,21 @@ import (
+ // Auxiliary information if the File describes a directory
+ type dirInfo struct {
+ 	dir uintptr // Pointer to DIR structure from dirent.h
++	fd  int     // the DIR's descriptor, opened with O_DIRECTORY
++}
++
++// lstat stats an entry relative to the DIR's own descriptor. The File's
++// descriptor may lack O_DIRECTORY, which QNX's *at calls require.
++func (d *dirInfo) lstat(name string) (*fileStat, error) {
++	fs := &fileStat{name: name}
++	err := ignoringEINTR(func() error {
++		return unix.Fstatat(d.fd, name, &fs.sys, unix.AT_SYMLINK_NOFOLLOW)
++	})
++	if err != nil {
++		return nil, err
++	}
++	fillFileStatFromSys(fs, name)
++	return fs, nil
+ }
+ 
+ func (d *dirInfo) close() {
+@@ -40,10 +56,18 @@ func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEn
+ 			break
+ 		}
+ 		dir, call, errno := f.pfd.OpenDir()
++		if errno == syscall.ENOTDIR {
++			dir, call, errno = f.reopenDir()
++		}
+ 		if errno != nil {
+ 			return nil, nil, nil, &PathError{Op: call, Path: f.name, Err: errno}
+ 		}
+-		d = &dirInfo{dir: dir}
++		fd, err := dirfd(dir)
++		if err != nil {
++			closedir(dir)
++			return nil, nil, nil, &PathError{Op: "dirfd", Path: f.name, Err: err}
++		}
++		d = &dirInfo{dir: dir, fd: fd}
+ 		if f.dirinfo.CompareAndSwap(nil, d) {
+ 			break
+ 		}
+@@ -81,28 +105,26 @@ func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEn
+ 		}
+ 		if mode == readdirName {
+ 			names = append(names, string(name))
+-		} else if mode == readdirDirEntry {
+-			// QNX's struct dirent has no type; newUnixDirent looks it up.
+-			de, err := newUnixDirent(f, string(name), ^FileMode(0))
+-			if IsNotExist(err) {
+-				// File disappeared between readdir and stat.
+-				// Treat as if it didn't exist.
+-				continue
+-			}
+-			if err != nil {
++			continue
++		}
++		// QNX's struct dirent has no type, so every entry is stat'ed here,
++		// once, and the result serves both its type and its FileInfo.
++		info, err := d.lstat(string(name))
++		if IsNotExist(err) {
++			// File disappeared between readdir and stat.
++			// Treat as if it didn't exist.
++			continue
++		}
++		if err != nil {
++			err = &PathError{Op: "fstatat", Path: f.name + "/" + string(name), Err: err}
++			if mode == readdirDirEntry {
+ 				return nil, dirents, nil, err
+ 			}
+-			dirents = append(dirents, de)
++			return nil, nil, infos, err
++		}
++		if mode == readdirDirEntry {
++			dirents = append(dirents, &unixDirent{parent: f.name, name: string(name), typ: info.Mode().Type(), info: info})
+ 		} else {
+-			info, err := f.lstatat(string(name))
+-			if IsNotExist(err) {
+-				// File disappeared between readdir + stat.
+-				// Treat as if it didn't exist.
+-				continue
+-			}
+-			if err != nil {
+-				return nil, nil, infos, err
+-			}
+ 			infos = append(infos, info)
+ 		}
+ 		runtime.KeepAlive(f)
+@@ -114,10 +136,48 @@ func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEn
+ 	return names, dirents, infos, nil
+ }
+ 
++// reopenDir handles a directory opened without O_DIRECTORY, as Open does:
++// QNX's fdopendir refuses such a descriptor (ENOTDIR), and neither openat
++// on it nor iofdinfo recovers the directory reliably. Reopen it by name
++// with O_DIRECTORY and use that only if it is the same directory.
++func (f *File) reopenDir() (uintptr, string, error) {
++	var want, got syscall.Stat_t
++	if err := ignoringEINTR(func() error { return syscall.Fstat(f.pfd.Sysfd, &want) }); err != nil {
++		return 0, "fstat", err
++	}
++	if want.Mode&syscall.S_IFMT != syscall.S_IFDIR {
++		return 0, "fdopendir", syscall.ENOTDIR
++	}
++	fd, err := ignoringEINTR2(func() (int, error) {
++		return syscall.Open(f.name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
++	})
++	if err != nil {
++		return 0, "open", err
++	}
++	if err := syscall.Fstat(fd, &got); err != nil || got.Dev != want.Dev || got.Ino != want.Ino {
++		syscall.Close(fd)
++		// The name no longer leads to this directory (renamed, or a
++		// relative name after a change of working directory).
++		return 0, "fdopendir", syscall.ENOTDIR
++	}
++	dir, err := fdopendir(fd)
++	if err != nil {
++		syscall.Close(fd)
++		return 0, "fdopendir", err
++	}
++	return dir, "", nil
++}
++
+ // Implemented in syscall/syscall_qnx.go.
+ 
++//go:linkname fdopendir syscall.fdopendir
++func fdopendir(fd int) (dir uintptr, err error)
++
+ //go:linkname closedir syscall.closedir
+ func closedir(dir uintptr) (err error)
+ 
++//go:linkname dirfd syscall.dirfd
++func dirfd(dir uintptr) (fd int, err error)
++
+ //go:linkname readdir_r syscall.readdir_r
+ func readdir_r(dir uintptr, entry *syscall.Dirent, result **syscall.Dirent, bufsize uint32) (res syscall.Errno)
+diff --git a/src/syscall/linkname_qnx.go b/src/syscall/linkname_qnx.go
+index 37ce9c6..2c280fe 100644
+--- a/src/syscall/linkname_qnx.go
++++ b/src/syscall/linkname_qnx.go
+@@ -9,8 +9,9 @@ import _ "unsafe"
+ // used by os
+ //go:linkname closedir
+ //go:linkname readdir_r
++//go:linkname dirfd
+ 
+-// used by internal/poll
++// used by internal/poll and os
+ //go:linkname fdopendir
+ 
+ // used by internal/syscall/unix
+diff --git a/src/syscall/syscall_qnx.go b/src/syscall/syscall_qnx.go
+index f0d656d..4fce6e3 100644
+--- a/src/syscall/syscall_qnx.go
++++ b/src/syscall/syscall_qnx.go
+@@ -648,7 +648,8 @@ func sendfile(outfd int, infd int, offset *int64, count int) (written int, err e
+ }
+ 
+ //sys	closedir(dir uintptr) (err error)
+-//sysnb	readdir_r(dir uintptr, entry *Dirent, result **Dirent, bufsize uint32) (res Errno) = SYS__readdir_r
++//sysnb	dirfd(dir uintptr) (fd int, err error)
++//sys	readdir_r(dir uintptr, entry *Dirent, result **Dirent, bufsize uint32) (res Errno) = SYS__readdir_r
+ 
+ /*
+  * Exposed directly
+diff --git a/src/syscall/zsyscall_qnx_arm64.go b/src/syscall/zsyscall_qnx_arm64.go
+index ba009e6..1808071 100644
+--- a/src/syscall/zsyscall_qnx_arm64.go
++++ b/src/syscall/zsyscall_qnx_arm64.go
+@@ -393,8 +393,23 @@ func libc_closedir_trampoline()
+ 
+ // THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
+ 
++func dirfd(dir uintptr) (fd int, err error) {
++	r0, _, e1 := rawSyscall(abi.FuncPCABI0(libc_dirfd_trampoline), uintptr(dir), 0, 0)
++	fd = int(r0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_dirfd_trampoline()
++
++//go:cgo_import_dynamic libc_dirfd dirfd "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
+ func readdir_r(dir uintptr, entry *Dirent, result **Dirent, bufsize uint32) (res Errno) {
+-	r0, _, _ := rawSyscall6(abi.FuncPCABI0(libc__readdir_r_trampoline), uintptr(dir), uintptr(unsafe.Pointer(entry)), uintptr(unsafe.Pointer(result)), uintptr(bufsize), 0, 0)
++	r0, _, _ := syscall6(abi.FuncPCABI0(libc__readdir_r_trampoline), uintptr(dir), uintptr(unsafe.Pointer(entry)), uintptr(unsafe.Pointer(result)), uintptr(bufsize), 0, 0)
+ 	res = Errno(r0)
+ 	return
+ }
+diff --git a/src/syscall/zsyscall_qnx_arm64.s b/src/syscall/zsyscall_qnx_arm64.s
+index 495fd94..52fd364 100644
+--- a/src/syscall/zsyscall_qnx_arm64.s
++++ b/src/syscall/zsyscall_qnx_arm64.s
+@@ -57,6 +57,8 @@ TEXT ·libc_accept4_trampoline(SB),NOSPLIT,$0-0
+ 	JMP	libc_accept4(SB)
+ TEXT ·libc_closedir_trampoline(SB),NOSPLIT,$0-0
+ 	JMP	libc_closedir(SB)
++TEXT ·libc_dirfd_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_dirfd(SB)
+ TEXT ·libc__readdir_r_trampoline(SB),NOSPLIT,$0-0
+ 	JMP	libc__readdir_r(SB)
+ TEXT ·libc_access_trampoline(SB),NOSPLIT,$0-0
+-- 
+2.50.1 (Apple Git-155)
+
