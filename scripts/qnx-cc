@@ -5,6 +5,6 @@
 set -euo pipefail
 container="${PERVIUS_CONTAINER:-qnx-build}"
 dir="$PWD"
-docker exec "$container" test -d "$dir" || dir=/
+docker exec "$container" test -d "$dir" </dev/null || dir=/
 exec docker exec -i -w "$dir" -e TMPDIR="${TMPDIR:-/tmp}" "$container" \
 	bash -c 'source "$HOME/qnx800/qnxsdp-env.sh" >/dev/null && exec qcc -Vgcc_ntoaarch64le "$@"' qcc "$@"
