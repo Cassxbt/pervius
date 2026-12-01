@@ -1,0 +1,20 @@
+#!/bin/bash
+# Run on the Mac in your own Terminal (it asks for your myQNX password; nothing is stored in this repo):
+#   docker exec -it qnx-build bash "$PWD/env/install-sdp.sh"   (from the repository root)
+# Syncs your licence, then installs QNX SDP 8.0 (with Linux host tools) into ~/qnx800.
+set -euo pipefail
+
+clt="$HOME/qnx/qnxsoftwarecenter/qnxsoftwarecenter_clt"
+
+read -rp "myQNX email: " user
+read -rsp "myQNX password (hidden): " pass
+echo
+
+"$clt" -myqnx.user "$user" -myqnx.password "$pass" -syncLicenseKeys -activateAll
+"$clt" -myqnx.user "$user" -myqnx.password "$pass" -listLicenseKeys
+"$clt" -myqnx.user "$user" -myqnx.password "$pass" -mirror \
+  -installBaseline com.qnx.qnx800 -destination "$HOME/qnx800"
+unset pass
+
+"$clt" -listInstalledRoots
+echo "Done. SDP at ~/qnx800 (on the Mac: $HOME/qnx800 is bind-mounted)."
