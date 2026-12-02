@@ -1,0 +1,50 @@
+From ec2ed87b49e6f9f64e6bbe94d8bbd7eae2376d1c Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 14:34:01 -0500
+Subject: [PATCH] os: document that Root cannot contain access on qnx
+
+---
+ src/os/dir_qnx.go | 9 +++++----
+ src/os/root.go    | 6 ++++++
+ 2 files changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/src/os/dir_qnx.go b/src/os/dir_qnx.go
+index 611792b..9bfe0c1 100644
+--- a/src/os/dir_qnx.go
++++ b/src/os/dir_qnx.go
+@@ -209,10 +209,11 @@ func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEn
+ // now (probes/g3/dirrename.c). So the File keeps the descriptor Open
+ // returned, whose identity is stable, and the calls that need O_DIRECTORY
+ // reopen the directory by name (absolute, if Open was given a relative
+-// one) and use it only while the name still leads to the File's
+-// directory. When it does not (the directory was renamed, a File from
+-// NewFile), they fail rather than act on another directory. A rename between the check and the call is a
+-// race QNX's pathname resolution cannot rule out.
++// one), using it only after checking that the name still leads to the
++// File's directory. When it does not (the directory was renamed, a File
++// from NewFile), they fail. The check detects a change made before it; a
++// change between the check and the call, which QNX's pathname resolution
++// leaves open, can go unseen.
+ 
+ // dirOrigin holds the absolute name of a directory that Open reached by
+ // a relative name, so it can be reopened after the working directory
+diff --git a/src/os/root.go b/src/os/root.go
+index d759727..f623a80 100644
+--- a/src/os/root.go
++++ b/src/os/root.go
+@@ -64,6 +64,12 @@ func OpenInRoot(dir, name string) (*File, error) {
+ //     escape the root.
+ //   - When GOOS=plan9 or GOOS=js, Root does not track directories across renames.
+ //     On these platforms, a Root references a directory name, not a file descriptor.
++//   - When GOOS=qnx, a Root's file descriptor refers to the directory's name,
++//     so Root does not track directories across renames. If the root directory
++//     or a directory within it is moved and its name given to another directory
++//     or a symbolic link while in use, operations may reach files outside the
++//     root. Do not rely on Root to contain access when others can rename or
++//     replace those directories.
+ //   - WASI preview 1 (GOOS=wasip1) does not support [Root.Chmod].
+ type Root struct {
+ 	root *root
+-- 
+2.50.1 (Apple Git-155)
+
