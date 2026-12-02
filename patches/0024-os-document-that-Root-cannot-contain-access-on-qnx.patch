@@ -1,4 +1,4 @@
-From ec2ed87b49e6f9f64e6bbe94d8bbd7eae2376d1c Mon Sep 17 00:00:00 2001
+From 4309d65e83bd2e4da45b657b02eb33fafdb3edc5 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 14:34:01 -0500
 Subject: [PATCH] os: document that Root cannot contain access on qnx
@@ -29,7 +29,7 @@ index 611792b..9bfe0c1 100644
  // dirOrigin holds the absolute name of a directory that Open reached by
  // a relative name, so it can be reopened after the working directory
 diff --git a/src/os/root.go b/src/os/root.go
-index d759727..f623a80 100644
+index d759727..0fe93b9 100644
 --- a/src/os/root.go
 +++ b/src/os/root.go
 @@ -64,6 +64,12 @@ func OpenInRoot(dir, name string) (*File, error) {
@@ -37,11 +37,11 @@ index d759727..f623a80 100644
  //   - When GOOS=plan9 or GOOS=js, Root does not track directories across renames.
  //     On these platforms, a Root references a directory name, not a file descriptor.
 +//   - When GOOS=qnx, a Root's file descriptor refers to the directory's name,
-+//     so Root does not track directories across renames. If the root directory
-+//     or a directory within it is moved and its name given to another directory
-+//     or a symbolic link while in use, operations may reach files outside the
-+//     root. Do not rely on Root to contain access when others can rename or
-+//     replace those directories.
++//     so Root does not track directories across renames. If the root directory,
++//     a directory above it, or a directory within it is moved and its name
++//     given to another directory or a symbolic link while in use, operations
++//     may reach files outside the root. Do not rely on Root to contain access
++//     when others can rename or replace those directories.
  //   - WASI preview 1 (GOOS=wasip1) does not support [Root.Chmod].
  type Root struct {
  	root *root
