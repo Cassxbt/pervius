@@ -6,11 +6,13 @@ set -euo pipefail
 vm="$(cd "$(dirname "$0")/../vm" && pwd)"
 prog=$1
 shift
-name="qnx-run-$(basename "$prog")-$$"
-# Quote each argument for the guest's shell: 'a'\''b' for a'b.
+name="qnx-run-$$" # never the program's own name: it goes into a guest command
+# Quote each argument for the guest's shell: 'a'\''b' for a'b. Parameter
+# expansion keeps trailing newlines, which command substitution would drop.
+q="'\\''"
 args=""
 for a in "$@"; do
-	args+=" '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"
+	args+=" '${a//\'/$q}'"
 done
 "$vm/ssh.sh" --put "$prog" "/tmp/$name"
 "$vm/ssh.sh" "chmod +x /tmp/$name && /tmp/$name$args; s=\$?; rm -f /tmp/$name; exit \$s"
