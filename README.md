@@ -21,16 +21,19 @@ Go for QNX 8.0. Pervius adds `GOOS=qnx` to the Go toolchain so Go programs build
 Requirements:
 - a QNX Software Development Platform 8.0 licence (the free QNX Everywhere licence works);
 - QNX's `qcc`: on Linux, source `qnxsdp-env.sh` and `scripts/qnx-cc` uses it directly; elsewhere, Docker runs it in a container;
-- QEMU;
+- QEMU, `sshpass` and `jq`;
 - Go 1.24.6 or newer to bootstrap.
 
 ```
 env/setup-container.sh       # QNX build container with your SDP installed
 scripts/fetch-go.sh          # clone Go 1.26.4, apply the patches, build the toolchain
 scripts/pervius build ./...  # build a Go program for QNX 8.0 aarch64
+vm/make-image.sh             # QEMU image from your SDP, with QNX's mkqnximage
+vm/run-aarch64.sh &          # boot it; ssh is forwarded to 127.0.0.1:2222
+scripts/qnx-run ./prog       # copy a program to the guest and run it
 ```
 
-`vm/` boots a QEMU image made with QNX's `mkqnximage`. Tests:
+Tests:
 - `tests/g2/check-all.sh` runs the runtime suite on the guest, from a directory holding `run-guest.sh` and the `tests/g2` programs, plus `netpoll-ee2a`, the poller test built with the runtime before its poller fix, as a negative control.
 - `tests/g3/sys`, `std` and `edge` check `syscall`, ordinary standard-library use, and the cases real applications stress.
 - `tests/g3/mqtt` is an MQTT client for a round trip through Mochi MQTT.
@@ -39,7 +42,7 @@ scripts/pervius build ./...  # build a Go program for QNX 8.0 aarch64
 
 The `tests/g2` programs and `tests/g3/sys` and `edge` call unexported functions, so build them with `-ldflags=-checklinkname=0`.
 
-These are our own checks. `tests/upstream/run.sh` builds Go's own package tests and runs them on the guest. With `-x tests/upstream/expected-failures.txt` it allows the failures listed there, and exits 0 only if every package ran to the end with no other failure and every listed test still failed (those marked `?` depend on the network or the disk, and may pass). It exits 1 on any other result and 2 if a build, copy or run did not complete. Run one at a time.
+These are our own checks. `tests/upstream/run.sh` builds Go's own package tests, runs them on the guest, and reads the results with `go tool test2json`. With `-x tests/upstream/expected-failures.txt` it allows the tests and subtests listed there to fail, and exits 0 only if every package ran to the end with no other failure and every listed test still failed. Those marked `?` depend on the network or the disk: they may pass, and if they fail they must show the error the list gives. A listed test that fails for a different reason is not detected; the results keep its output. The runner exits 1 on any other result and 2 if a build, copy, run or cleanup did not complete. Run one at a time.
 
 ### Go's own package tests on QNX 8.0 (aarch64, QEMU)
 
@@ -53,14 +56,14 @@ These are our own checks. `tests/upstream/run.sh` builds Go's own package tests 
 | `os/signal` | 17 | 1 | 1 | QNX names SIGTERM "software termination signal" |
 | `syscall` | 19 | 2 | 3 | `ReadDirent` is not supported |
 | `os` | 224 | 17 | 13 | QNX path behaviour that `os.Root` does not share (13); an `os.Root` descriptor follows its directory's name (1, the security limit below); `PATH_MAX` 1024 (2); whole-second timestamps on `/data` (1) |
-| `net` | 261 | 6 | 17 | multicast group listing not supported (2); answers from external DNS (2); a 2 KiB Unix datagram buffer (1); the guest's disk filled (1) |
+| `net` | 261 | 6 | 17 | multicast group listing not supported (2); answers from external DNS (2); a 2 KiB Unix datagram buffer (1); a 2 GiB file does not fit on the guest's disk (1) |
 
-Counts are top-level tests. Every failure has a known cause and none is a crash. Three come from the test environment (DNS answers from outside, the full disk); the rest are real differences, and code that relies on that behaviour will not work the same way on QNX. `tests/upstream/expected-failures.txt` names each failing test.
+Counts are top-level tests; the list names the 70 failing tests and subtests. Every failure has a known cause and none is a crash. Three come from the test environment (DNS answers from outside, the full disk); the rest are real differences, and code that relies on that behaviour will not work the same way on QNX. `tests/upstream/expected-failures.txt` names each failing test.
 
 ### Known limits on QNX
 
 - **Directories.** QNX's `fdopendir`, `fchdir` and `*at` calls need a directory opened with `O_DIRECTORY`, and such a descriptor follows the directory's *name*. So reading a directory from `os.Open`, and `File.Chdir`, reopen it by name and check it is the same directory, returning an error if it was renamed or removed. The check detects a change made before it; a change between the check and the call can go unseen.
-- **`os.Root` and `RemoveAll`** cannot be protected against renames and symlink swaps as on Linux, because QNX resolves `*at` calls by pathname. If a Root's directory (including one from `Root.OpenRoot`) is renamed and replaced with a symlink, the Root then reads files outside it (`tests/g3/rootlimit`); a directory inside it swapped during a call may be followed the same way. **Do not use `os.Root` as a security boundary on QNX** where others can rename or replace those directories; rely on the operating system's own access control instead. `os.Root` resolves `..` after symlinks as POSIX says; plain QNX paths resolve it lexically. A directory opened through a Root that was opened by a relative name cannot be read after `Chdir`.
+- **`os.Root` and `RemoveAll`** cannot be protected against renames and symlink swaps as on Linux, because QNX resolves `*at` calls by pathname. If a Root's directory (including one from `Root.OpenRoot`), or a directory above it, is renamed and replaced with a symlink, the Root then reads files outside it (`tests/g3/rootlimit`); a directory inside it swapped during a call may be followed the same way. **Do not use `os.Root` as a security boundary on QNX** where others can rename or replace those directories; rely on the operating system's own access control instead. `os.Root` resolves `..` after symlinks as POSIX says; plain QNX paths resolve it lexically. A directory opened through a Root that was opened by a relative name cannot be read after `Chdir`.
 - **`ReadDir`** stats every entry, because QNX directory entries carry no type. A directory whose entries cannot be stat'ed (some under `/dev` and `/proc` for ordinary users) lists with `Readdirnames` but not `ReadDir`.
 - **Not supported yet:** `syscall.ReadDirent`, multicast group listing, hardware crypto instructions (results are correct but slower).
 
