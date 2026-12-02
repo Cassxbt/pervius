@@ -25,12 +25,15 @@ Requirements:
 - Go 1.24.6 or newer to bootstrap.
 
 ```
-env/setup-container.sh       # QNX build container with your SDP installed
+env/setup-container.sh       # the qnx-build container
+docker exec -it qnx-build bash "$PWD/env/install-sdp.sh"       # your SDP, with your myQNX login
+docker exec -it qnx-build bash "$PWD/env/install-packages.sh"  # its QEMU target package
 scripts/fetch-go.sh          # clone Go 1.26.4, apply the patches, build the toolchain
-scripts/pervius build ./...  # build a Go program for QNX 8.0 aarch64
 vm/make-image.sh             # QEMU image from your SDP, with QNX's mkqnximage
 vm/run-aarch64.sh &          # boot it; ssh is forwarded to 127.0.0.1:2222
-scripts/qnx-run ./prog       # copy a program to the guest and run it
+vm/ssh.sh uname -a           # answers once the guest is up
+(cd tests/hello && ../../scripts/pervius build -o hello .)  # a Go program for QNX 8.0 aarch64
+scripts/qnx-run tests/hello/hello                           # copy it to the guest and run it
 ```
 
 Tests:
@@ -67,7 +70,7 @@ Counts are top-level tests; the list names the 70 failing tests and subtests. Ev
 - **`ReadDir`** stats every entry, because QNX directory entries carry no type. A directory whose entries cannot be stat'ed (some under `/dev` and `/proc` for ordinary users) lists with `Readdirnames` but not `ReadDir`.
 - **Not supported yet:** `syscall.ReadDirent`, multicast group listing, hardware crypto instructions (results are correct but slower).
 
-`vm/make-image.sh` gives `/data` 256 MB more than mkqnximage's default (about 260 MB in all), because Go's `os` and `net` tests write large files; `/tmp` is a link into it. The script runs mkqnximage in the build container on any host.
+`vm/make-image.sh` gives `/data` 256 MB beyond its contents (about 250 MB free), where mkqnximage's default gives 60 MB, because Go's `os` and `net` tests write large files; `/tmp` is a link into it. The script runs mkqnximage in the build container on any host.
 
 QNX images ship no CA bundle. Programs that verify TLS certificates need `SSL_CERT_FILE` or `SSL_CERT_DIR`.
 
