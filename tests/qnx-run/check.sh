@@ -6,7 +6,7 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 bin="$root/.tmp/argv"
 trap 'rm -f "$bin" "$root/.tmp/exit7.sh"' EXIT
 (cd "$root/tests/qnx-run/argv" && "$root/scripts/pervius" build -ldflags="-s -w" -o "$bin" main.go)
-args=("tail"$'\n' "two"$'\n\n' "mid"$'\n'"dle" "it's" "'" "''" "" "a b" '$(echo PWNED)' '`id`' 'x"y' '\' '*' ';echo PWNED' $'\t' -n --)
+args=("tail"$'\n' "two"$'\n\n' "mid"$'\n'"dle" "it's" "'" "''" "" "a b" '$(echo PWNED)' '`id`' 'x"y' '\' '*' ';echo PWNED' 'a&b<c>' $'\t' -n --)
 want=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:], separators=(",", ":")))' "${args[@]}")
 got=$("$root/scripts/qnx-run" "$bin" "${args[@]}") || { echo "FAIL qnx-run exited $?"; exit 1; }
 if [ "$got" != "$want" ]; then

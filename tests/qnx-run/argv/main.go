@@ -5,4 +5,8 @@ import (
 	"os"
 )
 
-func main() { json.NewEncoder(os.Stdout).Encode(os.Args[1:]) }
+func main() {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	enc.Encode(os.Args[1:])
+}
