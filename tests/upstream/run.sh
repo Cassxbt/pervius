@@ -14,8 +14,8 @@
 #
 # Exit status: 0 if every package ran to the end with no failure beyond
 # those expected; 1 if a test failed unexpectedly or an expected failure
-# passed; 2 if a build, copy, run or cleanup did not complete. One run at a
-# time: runs share tests/upstream/out.
+# passed; 2 if a build, copy, run or cleanup did not complete; 130 if
+# interrupted. One run at a time: runs share tests/upstream/out.
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 ssh="${PERVIUS_SSH:-$root/vm/ssh.sh}" # another guest: PERVIUS_SSH=its ssh.sh
@@ -45,6 +45,8 @@ stage=$("$ssh" 'mktemp -d /data/var/tmp/upstream.XXXXXX') || { echo "guest unrea
 # Tests can leave directories they made unwritable.
 clear="chmod -R u+rwx $stage 2>/dev/null; rm -rf $stage"
 trap 'rm -rf "$work"; "$ssh" "$clear"' EXIT
+# ssh exits 255 on Ctrl-C, which would only move on to the next package.
+trap 'exit 130' INT
 
 status=0
 worse() { [ "$1" -gt "$status" ] && status=$1; }
@@ -98,12 +100,16 @@ for arg in "$@"; do
 		infra "$pkg" "$counts, incomplete (ends: $result $(tail -1 "$log"))"
 		continue
 	fi
-	# A failure outside any test, as from TestMain, names no test.
-	if { [ "$code" = 1 ] && [ -z "$failed" ]; } || { [ "$code" = 0 ] && { [ "$result" = fail ] || [ -n "$failed" ]; }; }; then
+	# A run that passed names no failed test; one that failed names one,
+	# unless it failed outside any test, as from TestMain.
+	case "$code $result $([ -n "$failed" ] && echo named)" in
+	"0 pass " | "1 fail named") ;;
+	*)
 		echo "$pkg: $counts FAILED outside a named test, or results disagree with the exit status."
 		worse 1
 		continue
-	fi
+		;;
+	esac
 
 	listed=""; maybe=""
 	if [ -n "$expected" ]; then
@@ -119,16 +125,17 @@ for arg in "$@"; do
 	other=""
 	while read -r t; do
 		[ -n "$t" ] || continue
-		text=$(P="$pkg" T="$t" awk '$1 == ENVIRON["P"] && $2 == ENVIRON["T"] { sub(/^[^ ]+ +[^ ]+ +\? */, ""); print; exit }' "$expected")
-		# Not grep -q: its early exit would fail jq, and so the pipeline.
+		text=$(P="$pkg" T="$t" awk '$1 == ENVIRON["P"] && $2 == ENVIRON["T"] && $3 == "?" { sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+\?[ \t]*/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$expected")
+		# jq -j: test2json splits long lines across events. Not grep -q: its
+		# early exit would fail jq, and so the pipeline.
 		[ -n "$text" ] &&
-			jq -r --arg t "$t" 'select(.Action == "output" and (.Test == $t or (.Test // "" | startswith($t + "/")))) | .Output' "$events" |
+			jq -j --arg t "$t" 'select(.Action == "output" and (.Test == $t or (.Test // "" | startswith($t + "/")))) | .Output' "$events" |
 			grep -F -- "$text" >/dev/null || other+=" $t"
 	done < <(comm -12 <(echo "$failed" | sed '/^$/d') <(echo "$maybe" | sed '/^$/d'))
 	note=""
-	[ -n "$unexpected" ] && note+=" FAILED: $(echo $unexpected)."
+	[ -n "$unexpected" ] && note+=" FAILED: ${unexpected//$'\n'/ }."
 	[ -n "$other" ] && note+=" FAILED WITHOUT THE KNOWN ERROR:$other."
-	[ -n "$passed" ] && note+=" EXPECTED TO FAIL BUT DID NOT: $(echo $passed)."
+	[ -n "$passed" ] && note+=" EXPECTED TO FAIL BUT DID NOT: ${passed//$'\n'/ }."
 	if [ -n "$note" ]; then
 		worse 1
 	elif [ -n "$failed" ]; then
@@ -137,8 +144,8 @@ for arg in "$@"; do
 	echo "$pkg: $counts$note"
 done
 
-trap - EXIT
-rm -rf "$work"
+trap - EXIT INT
+rm -rf "$work" || { echo "cleanup failed: $work is left on this host"; worse 2; }
 "$ssh" "$clear && ! test -e $stage" || { echo "cleanup failed: $stage is left on the guest"; worse 2; }
 case $status in
 0) echo "result: pass" ;;
