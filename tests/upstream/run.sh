@@ -3,20 +3,24 @@
 # one package at a time, as go test would: from a copy of the package's
 # directory with its sources and testdata.
 #   tests/upstream/run.sh [-x expected.txt] os net time:-tags=timetzdata ...
-# Results go to tests/upstream/out/<pkg>.txt.
+# Results go to tests/upstream/out: <pkg>.txt is the test's output, and
+# <pkg>.json its results as go tool test2json reads them.
 #
-# Without -x, any failing test fails the run. With -x, the tests named in
-# the file may fail; a listed test that passes fails the run too, unless
-# its line is marked "?" (it depends on the network or the guest's disk).
+# Without -x, any failing test or subtest fails the run. With -x, those named
+# in the file may fail, and must: a listed test that does not fail fails the
+# run, unless its line is marked "?". A "?" test that fails must show the
+# error its line gives. A listed test failing for another reason is not
+# detected; its output is in the results.
 #
 # Exit status: 0 if every package ran to the end with no failure beyond
 # those expected; 1 if a test failed unexpectedly or an expected failure
-# passed; 2 if a build, copy or run did not complete. One run at a time:
-# runs share tests/upstream/out.
+# passed; 2 if a build, copy, run or cleanup did not complete. One run at a
+# time: runs share tests/upstream/out.
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 ssh="${PERVIUS_SSH:-$root/vm/ssh.sh}" # another guest: PERVIUS_SSH=its ssh.sh
 src="$root/go/src"
+go="$root/go/bin/go"
 out="$root/tests/upstream/out"
 expected=""
 usage() { echo "usage: $0 [-x expected.txt] package[:flags]..."; exit 2; }
@@ -24,23 +28,23 @@ if [ "${1:-}" = "-x" ]; then
 	[ $# -ge 2 ] || usage
 	expected="$2"
 	shift 2
-	[ -r "$expected" ] || { echo "cannot read $expected"; exit 2; }
+	[ -f "$expected" ] && [ -r "$expected" ] || { echo "cannot read $expected"; exit 2; }
 fi
 [ $# -gt 0 ] || usage
-mkdir -p "$out"
+command -v jq >/dev/null || { echo "needs jq"; exit 2; }
+[ -x "$go" ] || { echo "no toolchain at $go: run scripts/fetch-go.sh"; exit 2; }
 export COPYFILE_DISABLE=1 # no macOS ._ files in the copied testdata
 
+mkdir -p "$out" "$root/.tmp" && work=$(mktemp -d "$root/.tmp/upstream.XXXXXX") || { echo "cannot make a work directory"; exit 2; }
+trap 'rm -rf "$work"' EXIT
 # Each run stages under its own directory, so runs cannot remove each
 # other's files. /tmp is a link to /data/var/tmp; the staging path is the
 # real one, because some tests compare a socket's path with the one they made.
 stage=$("$ssh" 'mktemp -d /data/var/tmp/upstream.XXXXXX') || { echo "guest unreachable"; exit 2; }
-case "$stage" in
-/data/var/tmp/upstream.?*) ;;
-*) echo "guest gave no staging directory"; exit 2 ;;
-esac
-mkdir -p "$root/.tmp"
-work=$(mktemp -d "$root/.tmp/upstream.XXXXXX")
-trap 'rm -rf "$work"; "$ssh" "rm -rf $stage"' EXIT
+[[ "$stage" =~ ^/data/var/tmp/upstream\.[A-Za-z0-9]{6}$ ]] || { echo "guest gave no staging directory"; exit 2; }
+# Tests can leave directories they made unwritable.
+clear="chmod -R u+rwx $stage 2>/dev/null; rm -rf $stage"
+trap 'rm -rf "$work"; "$ssh" "$clear"' EXIT
 
 status=0
 worse() { [ "$1" -gt "$status" ] && status=$1; }
@@ -51,14 +55,16 @@ for arg in "$@"; do
 	[[ "$arg" == *:* ]] && tags="${arg#*:}"
 	name=$(echo "$pkg" | tr / _)
 	bin="$work/$name.test"
-	result="$out/$name.txt"
-	rm -f "$result"
+	log="$out/$name.txt"
+	events="$out/$name.json"
+	rm -f "$log" "$events"
 	(cd "$src" && "$root/scripts/pervius" test -c -vet=off -trimpath $tags -ldflags="-s -w" -o "$bin" "$pkg") || { infra "$pkg" "build failed"; continue; }
 	[ -f "$bin" ] || { infra "$pkg" "has no tests"; continue; }
 
-	# The binary, the package directory and 8 MB for the tests' files.
-	need=$(( $(du -k "$bin" | cut -f1) + $(du -sk "$src/$pkg" | cut -f1) + 8192 ))
-	free=$("$ssh" "rm -rf $stage/* && df -k $stage" | awk 'END { print $4 }')
+	# The binary, the package directory, and room for the tests' files:
+	# os's TestLargeCopyViaNetwork alone writes two 10 MiB files.
+	need=$(( $(du -k "$bin" | cut -f1) + $(du -sk "$src/$pkg" | cut -f1) + 32768 ))
+	free=$("$ssh" "chmod -R u+rwx $stage 2>/dev/null; rm -rf $stage/* && df -k $stage" | awk 'END { print $4 }') || { infra "$pkg" "cannot clear the staging directory or read the guest's free space"; continue; }
 	[[ "$free" =~ ^[0-9]+$ ]] || { infra "$pkg" "cannot read the guest's free space"; continue; }
 	[ "$free" -ge "$need" ] || { infra "$pkg" "guest has ${free} KB free, needs ${need} KB"; continue; }
 
@@ -70,28 +76,30 @@ for arg in "$@"; do
 		(cd "$src" && tar cf - testdata) | "$ssh" "cd $stage && tar xf -"
 	fi &&
 	"$ssh" --put "$bin" "$stage/$name.test" &&
-	[ "$("$ssh" "find $stage -name '._*' | wc -l" | tr -d ' ')" = 0 ] || { infra "$pkg" "copy to the guest failed"; continue; }
+	meta=$("$ssh" "find $stage -name '._*'") && [ -z "$meta" ] || { infra "$pkg" "copy to the guest failed"; continue; }
 
-	"$ssh" "cd $dir && chmod +x $stage/$name.test && TMPDIR=$stage/tmp timeout -s KILL 1800 $stage/$name.test -test.v -test.timeout=25m > $stage/log 2>&1; echo \"exit=\$?\" >> $stage/log" &&
-	"$ssh" "cat $stage/log" > "$result" || { infra "$pkg" "run or collection failed"; continue; }
+	# -test.v=test2json marks the test framework's own lines, so a test's
+	# output cannot be mistaken for a result.
+	"$ssh" "cd $dir && chmod +x $stage/$name.test && TMPDIR=$stage/tmp timeout -s KILL 1800 $stage/$name.test -test.v=test2json -test.timeout=25m > $stage/log 2>&1; echo \"exit=\$?\" >> $stage/log" &&
+	"$ssh" "cat $stage/log" > "$log" || { infra "$pkg" "run or collection failed"; continue; }
 	rm -f "$bin"
+	sed '$d' "$log" | GOOS= GOARCH= "$go" tool test2json -p "$pkg" > "$events" || { infra "$pkg" "cannot read the results"; continue; }
 
-	# Top-level results start a line, or follow output a test left
-	# without a newline; subtests' are indented.
-	failed=$(grep -Eo '(^|[^ ])--- FAIL: [^ ]+' "$result" | sed 's/.*--- FAIL: //')
-	pass=$(grep -Ec '(^|[^ ])--- PASS: ' "$result"); skip=$(grep -Ec '(^|[^ ])--- SKIP: ' "$result")
-	fail=$(echo "$failed" | sed '/^$/d' | wc -l | tr -d ' ')
-	counts="pass=$pass fail=$fail skip=$skip"
-	# A run that finished prints PASS and exits 0, or FAIL and exits 1; a
-	# TestMain may print more after it (net prints socket statistics).
-	# Anything else (a panic, the timeout, a cut-off log) is incomplete.
-	ending="$(grep -E '^(PASS|FAIL)$' "$result" | tail -1) $(tail -1 "$result") "
-	if [ "$ending" != "PASS exit=0 " ] && [ "$ending" != "FAIL exit=1 " ]; then
-		infra "$pkg" "$counts, incomplete (ends: $ending)"
+	# Counts are of top-level tests; failures are compared at every depth.
+	counts=$(jq -rs '[.[] | select(.Test and (.Test | contains("/") | not)) | .Action] as $a |
+		"pass=\($a | map(select(. == "pass")) | length) fail=\($a | map(select(. == "fail")) | length) skip=\($a | map(select(. == "skip")) | length)"' "$events")
+	failed=$(jq -r 'select(.Action == "fail" and .Test) | .Test' "$events" | sort -u)
+	[ "$counts" = "pass=0 fail=0 skip=0" ] && { infra "$pkg" "ran no tests"; continue; }
+	# A run that finished prints PASS or FAIL and exits 0 or 1. Anything
+	# else (a panic, the timeout, a cut-off log) is incomplete.
+	result=$(jq -r 'select(.Test == null and (.Action == "pass" or .Action == "fail")) | .Action' "$events" | tail -1)
+	code=$(tail -1 "$log" | sed -n 's/^exit=\([01]\)$/\1/p')
+	if [ -z "$result" ] || [ -z "$code" ]; then
+		infra "$pkg" "$counts, incomplete (ends: $result $(tail -1 "$log"))"
 		continue
 	fi
 	# A failure outside any test, as from TestMain, names no test.
-	if { [ "$ending" = "FAIL exit=1 " ] && [ "$fail" -eq 0 ]; } || { [ "$ending" = "PASS exit=0 " ] && [ "$fail" -gt 0 ]; }; then
+	if { [ "$code" = 1 ] && [ -z "$failed" ]; } || { [ "$code" = 0 ] && { [ "$result" = fail ] || [ -n "$failed" ]; }; }; then
 		echo "$pkg: $counts FAILED outside a named test, or results disagree with the exit status."
 		worse 1
 		continue
@@ -99,23 +107,39 @@ for arg in "$@"; do
 
 	listed=""; maybe=""
 	if [ -n "$expected" ]; then
-		listed=$(awk -v p="$pkg" '$1 == p { print $2 }' "$expected")
-		maybe=$(awk -v p="$pkg" '$1 == p && $3 == "?" { print $2 }' "$expected")
+		listed=$(awk -v p="$pkg" '$1 == p { print $2 }' "$expected" | sort -u)
+		maybe=$(awk -v p="$pkg" '$1 == p && $3 == "?" { print $2 }' "$expected" | sort -u)
 	fi
-	unexpected=$(comm -23 <(echo "$failed" | sed '/^$/d' | sort) <(echo "$listed" | sed '/^$/d' | sort))
+	unexpected=$(comm -23 <(echo "$failed" | sed '/^$/d') <(echo "$listed" | sed '/^$/d'))
 	# A listed test that did not fail: it passed, was skipped or is gone.
-	passed=$(comm -13 <(echo "$failed" | sed '/^$/d' | sort) <(echo "$listed" | sed '/^$/d' | sort))
-	passed=$(comm -23 <(echo "$passed" | sed '/^$/d') <(echo "$maybe" | sed '/^$/d' | sort))
+	passed=$(comm -13 <(echo "$failed" | sed '/^$/d') <(echo "$listed" | sed '/^$/d'))
+	passed=$(comm -23 <(echo "$passed" | sed '/^$/d') <(echo "$maybe" | sed '/^$/d'))
+	# A "?" test that failed must show its known error, in its own output
+	# or a subtest's.
+	other=""
+	while read -r t; do
+		[ -n "$t" ] || continue
+		text=$(P="$pkg" T="$t" awk '$1 == ENVIRON["P"] && $2 == ENVIRON["T"] { sub(/^[^ ]+ +[^ ]+ +\? */, ""); print; exit }' "$expected")
+		# Not grep -q: its early exit would fail jq, and so the pipeline.
+		[ -n "$text" ] &&
+			jq -r --arg t "$t" 'select(.Action == "output" and (.Test == $t or (.Test // "" | startswith($t + "/")))) | .Output' "$events" |
+			grep -F -- "$text" >/dev/null || other+=" $t"
+	done < <(comm -12 <(echo "$failed" | sed '/^$/d') <(echo "$maybe" | sed '/^$/d'))
 	note=""
 	[ -n "$unexpected" ] && note+=" FAILED: $(echo $unexpected)."
+	[ -n "$other" ] && note+=" FAILED WITHOUT THE KNOWN ERROR:$other."
 	[ -n "$passed" ] && note+=" EXPECTED TO FAIL BUT DID NOT: $(echo $passed)."
 	if [ -n "$note" ]; then
 		worse 1
-	elif [ "$fail" -gt 0 ]; then
+	elif [ -n "$failed" ]; then
 		note=" all failures expected."
 	fi
 	echo "$pkg: $counts$note"
 done
+
+trap - EXIT
+rm -rf "$work"
+"$ssh" "$clear && ! test -e $stage" || { echo "cleanup failed: $stage is left on the guest"; worse 2; }
 case $status in
 0) echo "result: pass" ;;
 1) echo "result: unexpected test results" ;;

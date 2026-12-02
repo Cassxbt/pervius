@@ -1,29 +1,97 @@
-# Go tests known to fail on QNX 8.0, one per line: package, test, and "?"
-# if the result depends on the network or the guest's disk. run.sh -x
-# reads this file. The README's test table and known limits give the causes.
-os/signal TestNotifyContextStringer # QNX names SIGTERM "software termination signal"
-syscall TestDirent # ReadDirent is not supported
-syscall TestDirentRepeat # ReadDirent is not supported
-os TestGetwdDeep # PATH_MAX is 1024
-os TestGetwdDeepWithPWDSet # PATH_MAX is 1024
-os TestRootChtimes # whole-second timestamps on /data
-os TestRootRenameAfterOpen # a QNX directory descriptor follows its name
-os TestRootOpen_Directory # QNX resolves .. lexically; os.Root resolves it after symlinks
-os TestRootConsistencyOpen # the same, and rename("dir/.") succeeds on QNX
-os TestRootConsistencyChmod # the same
-os TestRootConsistencyMkdir # the same
-os TestRootConsistencyMkdirAll # the same
-os TestRootConsistencyRemove # the same
-os TestRootConsistencyStat # the same
-os TestRootConsistencyLstat # the same
-os TestRootConsistencyRename # the same
-os TestRootConsistencyLink # the same
-os TestRootConsistencySymlink # the same
-os TestRootConsistencyChown # the same
-os TestRootConsistencyLchown # the same
-net TestInterfaceMulticastAddrs # multicast group listing is not supported
-net TestIPv4MulticastListener # multicast group listing is not supported
-net TestUnixConnSpecificMethods # a 2 KiB Unix datagram buffer refuses the send
-net TestLookupCNAME ? # answers from external DNS
-net TestLookupNoSuchHost ? # answers from external DNS
-net TestSendfileWithLargeFile ? # the guest's 63 MB disk fills
+# Go tests and subtests known to fail on QNX 8.0, read by run.sh -x. Each
+# line names a package and a test. A line ending "? text" depends on the
+# network or the guest's disk: that test may pass, and if it fails its output
+# must contain the text. The README's test table and known limits give the
+# causes.
+
+# QNX names SIGTERM "software termination signal".
+os/signal TestNotifyContextStringer
+
+# syscall.ReadDirent is not supported.
+syscall TestDirent
+syscall TestDirentRepeat
+
+# PATH_MAX is 1024.
+os TestGetwdDeep
+os TestGetwdDeepWithPWDSet
+
+# Whole-second timestamps on /data.
+os TestRootChtimes
+os TestRootChtimes/plain_path
+os TestRootChtimes/path_in_directory
+os TestRootChtimes/symlink
+os TestRootChtimes/symlink_ending_in_slash
+os TestRootChtimes/symlink_chain
+os TestRootChtimes/path_with_dot
+os TestRootChtimes/path_with_dotdot
+os TestRootChtimes/dotdot_no_symlink
+os TestRootChtimes/dotdot_after_symlink
+os TestRootChtimes/dotdot_before_symlink
+os TestRootChtimes/symlink_ends_in_dot
+
+# A QNX directory descriptor follows its name.
+os TestRootRenameAfterOpen
+
+# QNX resolves .. lexically; os.Root resolves it after symlinks.
+os TestRootOpen_Directory
+os TestRootOpen_Directory/dotdot_after_symlink
+os TestRootConsistencyOpen
+os TestRootConsistencyOpen/dotdot_in_path_after_symlink
+os TestRootConsistencyChmod
+os TestRootConsistencyChmod/dotdot_in_path_after_symlink
+os TestRootConsistencyMkdir
+os TestRootConsistencyMkdir/dotdot_in_path_after_symlink
+os TestRootConsistencyMkdirAll
+os TestRootConsistencyMkdirAll/dotdot_in_path_after_symlink
+os TestRootConsistencyRemove
+os TestRootConsistencyRemove/dotdot_in_path_after_symlink
+os TestRootConsistencyStat
+os TestRootConsistencyStat/dotdot_in_path_after_symlink
+os TestRootConsistencyLstat
+os TestRootConsistencyLstat/dotdot_in_path_after_symlink
+os TestRootConsistencyLink
+os TestRootConsistencyLink/from
+os TestRootConsistencyLink/from/dotdot_in_path_after_symlink
+os TestRootConsistencySymlink
+os TestRootConsistencySymlink/dotdot_in_path_after_symlink
+os TestRootConsistencyChown
+os TestRootConsistencyChown/dotdot_in_path_after_symlink
+os TestRootConsistencyLchown
+os TestRootConsistencyLchown/dotdot_in_path_after_symlink
+
+# The same, and rename("dir/.") succeeds on QNX.
+os TestRootConsistencyRename
+os TestRootConsistencyRename/from
+os TestRootConsistencyRename/from/dot
+os TestRootConsistencyRename/from/dot_slash
+os TestRootConsistencyRename/from/dotdot_in_path_after_symlink
+
+# Multicast group listing is not supported.
+net TestInterfaceMulticastAddrs
+net TestIPv4MulticastListener
+
+# A 2 KiB Unix datagram buffer refuses the send.
+net TestUnixConnSpecificMethods
+
+# Answers from external DNS, through QEMU's resolver.
+net TestLookupCNAME ? want a record containing
+net TestLookupNoSuchHost ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupHost_NXDOMAIN ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupHost_NXDOMAIN/default_resolver ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupHost_NXDOMAIN/forced_go_resolver ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupHost_NXDOMAIN/forced_cgo_resolver ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupMX_NXDOMAIN ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupMX_NXDOMAIN/default_resolver ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupMX_NXDOMAIN/forced_go_resolver ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupMX_NXDOMAIN/forced_cgo_resolver ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupNS_NXDOMAIN ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupNS_NXDOMAIN/default_resolver ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupNS_NXDOMAIN/forced_go_resolver ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupNS_NXDOMAIN/forced_cgo_resolver ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupTXT_NXDOMAIN ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupTXT_NXDOMAIN/default_resolver ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupTXT_NXDOMAIN/forced_go_resolver ? IsNotFound is set to false
+net TestLookupNoSuchHost/LookupTXT_NXDOMAIN/forced_cgo_resolver ? IsNotFound is set to false
+
+# A 2 GiB file does not fit on the guest's disk.
+net TestSendfileWithLargeFile ? no space left on device
