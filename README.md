@@ -67,7 +67,7 @@ Counts are top-level tests; the list names the 70 failing tests and subtests. Ev
 - **`ReadDir`** stats every entry, because QNX directory entries carry no type. A directory whose entries cannot be stat'ed (some under `/dev` and `/proc` for ordinary users) lists with `Readdirnames` but not `ReadDir`.
 - **Not supported yet:** `syscall.ReadDirent`, multicast group listing, hardware crypto instructions (results are correct but slower).
 
-The default image's `/data` partition is 63 MB, and `/tmp` is a link into it. Build test programs with `-ldflags="-s -w"` and copy them over one at a time.
+`vm/make-image.sh` gives `/data` 256 MB more than mkqnximage's default (about 260 MB in all), because Go's `os` and `net` tests write large files; `/tmp` is a link into it. The script runs mkqnximage in the build container on any host.
 
 QNX images ship no CA bundle. Programs that verify TLS certificates need `SSL_CERT_FILE` or `SSL_CERT_DIR`.
 
