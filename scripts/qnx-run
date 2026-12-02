@@ -14,7 +14,9 @@ args=""
 for a in "$@"; do
 	args+=" '${a//\'/$q}'"
 done
-trap '"$ssh" "rm -f /tmp/$name"' EXIT
-trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+# Keep the program's exit status if the guest is gone by then. INT is
+# trapped because ssh exits 255 on it; other signals end the script at once.
+trap 'rc=$?; "$ssh" "rm -f /tmp/$name" || true; exit $rc' EXIT
+trap 'exit 130' INT
 "$ssh" --put "$prog" "/tmp/$name"
 "$ssh" "chmod +x /tmp/$name && /tmp/$name$args"
