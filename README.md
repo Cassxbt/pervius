@@ -5,7 +5,7 @@ Go for QNX 8.0. Pervius adds `GOOS=qnx` to the Go toolchain so Go programs build
 > Work in progress, tested on QNX 8.0 for aarch64 in QEMU.
 > - **Runtime and standard library run on QNX:** files, directories, processes, signals, time, TCP and HTTP.
 > - **Real application:** [Mochi MQTT](https://github.com/mochi-mqtt/server) builds and runs on QNX with no changes to its source.
-> - **Next:** Go access to QNX message passing.
+> - **QNX message passing from Go:** the `msg` package lets Go programs serve and call native QNX services by name. A native C service, a Go bridge and unmodified Mochi recover from each other's failures, and a QNX security policy decides which processes may reach the service.
 
 ## How it works
 
@@ -15,6 +15,38 @@ Go for QNX 8.0. Pervius adds `GOOS=qnx` to the Go toolchain so Go programs build
   - The network poller uses `poll(2)`.
   - Profiling uses per-thread CPU-time timers.
 - **Linking**: Go programs are linked by QNX's `qcc`, so QNX's own startup code runs first.
+
+## Native message passing
+
+QNX services talk by synchronous messages: a client sends, the server receives and replies, and the client stays blocked until it does. Patch 0025 adds the kernel calls to `syscall` (`MsgSend`, `MsgReceive`, `MsgReply`, `MsgError`, pulses, `TimerTimeout`, and the `name_attach` family), and the `msg` package wraps them:
+
+```go
+srv, err := msg.Listen("pervius-sensor") // registers /dev/name/local/pervius-sensor
+req, err := srv.Receive(buf)              // the sender is blocked until the reply
+req.Reply(0, out)
+
+conn, err := msg.Dial("pervius-sensor")
+status, err := conn.SendTimeout(request, reply, 500*time.Millisecond)
+```
+
+Each message starts with a little-endian `uint16` type of `0x200` or more; QNX uses the lower ones, and the server answers those itself. A goroutine blocked in `Receive` or `Send` holds one thread, not the scheduler: `tests/g4/msgcheck` keeps 100 of them blocked while timers run. A send that times out may still have been received by the server, so a client that retries should expect a request to have been carried out once without its reply.
+
+`examples/` puts it to work on the guest:
+
+| Program | Language | Role |
+|---|---|---|
+| `sensor/sensor.c` | C | A native service: a simulated temperature sensor with a setpoint |
+| `gosensor` | Go | The same service, written with `msg.Listen` |
+| `sensor/sensorctl.c` | C | A native client of either |
+| `bridge` | Go | Reads the sensor with `msg` and publishes to MQTT; sends setpoints from MQTT to the sensor |
+| Mochi MQTT v2.7.9 | Go | The broker, built from its own source, unmodified |
+| `watch` | Go | Checks the readings that reach MQTT |
+
+`examples/run-demo.sh` builds them, copies them to the guest and runs `examples/demo.sh`, which breaks each part in turn and checks the rest by process id: the C service hangs (the bridge times out instead of hanging), is killed and replaced by the Go service (the bridge reconnects and restores the setpoint), the bridge is killed (the service keeps serving the C client), and Mochi is killed and restarted. Readings that reach MQTT are counted for gaps and repeats throughout.
+
+`vm/make-image.sh --secpol=secure` builds an image that enforces `vm/secpol/policy.txt`. There the sensor runs as `sensor_t` and the bridge as `bridge_t`, which may connect to it. `examples/run-demo.sh --policy` shows `sensorctl` refused with `EPERM` when started as `intruder_t` or as the login user, and the Go bridge refused when started as `intruder_t`, while the allowed bridge's readings carry on. On an image built with `--secpol=open`, which enforces nothing, the same script fails, as it should. The policy is `vm/secpol/base.txt` plus the rules QNX's `secpolgenerate` recorded while the system and the demo ran in open mode.
+
+Go is not a hard real-time language: timing-critical work belongs in native QNX processes, and Go serves them.
 
 ## Build
 
@@ -44,6 +76,8 @@ Tests:
 - `tests/g3/mqtt` is an MQTT client for a round trip through Mochi MQTT.
 - `tests/g3/rootlimit` shows the `os.Root` limit below.
 - `tests/qnx-run/check.sh` checks that `scripts/qnx-run` passes arguments and exit status intact.
+- `tests/g4/msgcheck` checks message passing: round trips up to 60,000 bytes, error replies, names, a send timeout, a dead server, pulses, and 100 goroutines blocked in `MsgReceive`.
+- `examples/run-demo.sh` and `examples/run-demo.sh --policy` run the demos above.
 
 The `tests/g2` programs and `tests/g3/sys` and `edge` call unexported functions, so build them with `-ldflags=-checklinkname=0`.
 
@@ -82,10 +116,12 @@ QNX images ship no CA bundle. Programs that verify TLS certificates need `SSL_CE
 |---|---|
 | `patches/` | The Go changes, one commit per patch |
 | `scripts/` | Toolchain fetch and build, the `pervius` command, the qcc wrapper |
-| `env/`, `vm/` | QNX build container and QEMU guest scripts |
+| `env/`, `vm/` | QNX build container and QEMU guest scripts; `vm/secpol/` holds the security policies |
 | `gen/` | Programs that print QNX constants and structure layouts from QNX's headers, run on the target |
 | `probes/` | C programs that check QNX behaviour the port depends on |
-| `tests/` | Runtime and library tests, the suites that run them on QNX, and a runner for Go's own tests |
+| `msg/` | The `msg` package: QNX message passing for Go programs |
+| `examples/` | The native C service, the Go bridge and service, and the recovery and policy demos |
+| `tests/` | Runtime, library and message-passing tests, the suites that run them on QNX, and a runner for Go's own tests |
 | `tools/` | Checks that measure what an application needs from QNX |
 
 ## Notes
