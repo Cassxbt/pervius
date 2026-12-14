@@ -55,7 +55,7 @@ infra() { echo "$1: $2"; worse 2; }
 for arg in "$@"; do
 	pkg="${arg%%:*}"; tags=""
 	[[ "$arg" == *:* ]] && tags="${arg#*:}"
-	name=$(echo "$pkg" | tr / _)
+	name=${pkg//\//_}
 	bin="$work/$name.test"
 	log="$out/$name.txt"
 	events="$out/$name.json"
@@ -65,13 +65,16 @@ for arg in "$@"; do
 
 	# The binary, the package directory, and room for the tests' files:
 	# os's TestLargeCopyViaNetwork alone writes two 10 MiB files.
-	need=$(( $(du -k "$bin" | cut -f1) + $(du -sk "$src/$pkg" | cut -f1) + 32768 ))
+	binsize=$(du -k "$bin" | cut -f1) && srcsize=$(du -sk "$src/$pkg" | cut -f1) &&
+		[[ "$binsize" =~ ^[0-9]+$ && "$srcsize" =~ ^[0-9]+$ ]] ||
+		{ infra "$pkg" "cannot measure staging requirements"; continue; }
+	need=$((binsize + srcsize + 32768))
 	free=$("$ssh" "chmod -R u+rwx $stage 2>/dev/null; rm -rf $stage/* && df -k $stage" | awk 'END { print $4 }') || { infra "$pkg" "cannot clear the staging directory or read the guest's free space"; continue; }
 	[[ "$free" =~ ^[0-9]+$ ]] || { infra "$pkg" "cannot read the guest's free space"; continue; }
 	[ "$free" -ge "$need" ] || { infra "$pkg" "guest has ${free} KB free, needs ${need} KB"; continue; }
 
 	dir="$stage/$pkg"
-	subdirs=$(cd "$src/$pkg" && find . -mindepth 1 -maxdepth 1 -type d ! -name testdata | tr '\n' ' ')
+	subdirs=$(cd "$src/$pkg" && find . -mindepth 1 -maxdepth 1 -type d ! -name testdata | tr '\n' ' ') || { infra "$pkg" "cannot list package directories"; continue; }
 	"$ssh" "mkdir -p $dir $stage/tmp && cd $dir && mkdir -p . $subdirs" &&
 	(cd "$src/$pkg" && tar cf - *.go $([ -d testdata ] && echo testdata)) | "$ssh" "cd $dir && tar xf -" &&
 	if [ "$pkg" = net ]; then # sendfile tests read ../testdata
@@ -131,11 +134,18 @@ for arg in "$@"; do
 	while read -r t; do
 		[ -n "$t" ] || continue
 		text=$(P="$pkg" T="$t" awk '$1 == ENVIRON["P"] && $2 == ENVIRON["T"] && $3 == "?" { sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+\?[ \t]*/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$expected") || { infra "$pkg" "result extraction failed"; continue 2; }
-		# jq -j: test2json splits long lines across events. Not grep -q: its
-		# early exit would fail jq, and so the pipeline.
-		[ -n "$text" ] &&
-			jq -j --arg t "$t" 'select(.Action == "output" and (.Test == $t or (.Test // "" | startswith($t + "/")))) | .Output' "$events" |
-			grep -F -- "$text" >/dev/null || other+=" $t"
+		# jq -j: test2json splits long lines across events. Check extraction separately.
+		jq -j --arg t "$t" 'select(.Action == "output" and (.Test == $t or (.Test // "" | startswith($t + "/")))) | .Output' "$events" > "$work/diagnostic" ||
+			{ infra "$pkg" "cannot extract diagnostic"; continue 2; }
+		if [ -z "$text" ]; then
+			other+=" $t"
+		elif grep -F -- "$text" "$work/diagnostic" >/dev/null; then
+			:
+		elif [ "$?" -eq 1 ]; then
+			other+=" $t"
+		else
+			infra "$pkg" "cannot check diagnostic"; continue 2
+		fi
 	done < "$work/matched"
 	note=""
 	[ -n "$unexpected" ] && note+=" FAILED: ${unexpected//$'\n'/ }."
