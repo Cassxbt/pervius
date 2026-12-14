@@ -1,4 +1,4 @@
-From fcab0250a33f8ee8649ed258ab03b0d0ae8e8e5e Mon Sep 17 00:00:00 2001
+From 59597d4030d19675b2629a110e6e0f94de18b138 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 05:17:54 -0500
 Subject: [PATCH] runtime, syscall: send with a timeout in one qnx call
@@ -6,41 +6,52 @@ Subject: [PATCH] runtime, syscall: send with a timeout in one qnx call
 TimerTimeout applies to the thread's next kernel call. Called apart from
 MsgSend, the runtime's own calls in between (rescheduling, signal masks,
 allocation) consumed it about once in a hundred sends, leaving the send
-unbounded. MsgSendTimeout arms and sends in one trip to the system stack.
+unbounded. MsgSendTimeout arms and sends in one trip to the system stack,
+with the preemption signal blocked so it cannot fail the send with EINTR.
 ---
- src/runtime/sys_qnx.go      | 18 ++++++++++++++++++
- src/runtime/sys_qnx_arm64.s | 34 ++++++++++++++++++++++++++++++++++
- src/syscall/syscall_qnx.go  | 27 +++++++++++++++++++++++++++
- 3 files changed, 79 insertions(+)
+ src/runtime/sys_qnx.go      | 28 ++++++++++++++++++++++++
+ src/runtime/sys_qnx_arm64.s | 43 +++++++++++++++++++++++++++++++++++++
+ src/syscall/syscall_qnx.go  | 28 ++++++++++++++++++++++++
+ 3 files changed, 99 insertions(+)
 
 diff --git a/src/runtime/sys_qnx.go b/src/runtime/sys_qnx.go
-index 4152c28..3755497 100644
+index 4152c28..2fd85f5 100644
 --- a/src/runtime/sys_qnx.go
 +++ b/src/runtime/sys_qnx.go
-@@ -211,6 +211,22 @@ func write1(fd uintptr, p unsafe.Pointer, n int32) int32 {
+@@ -211,6 +211,32 @@ func write1(fd uintptr, p unsafe.Pointer, n int32) int32 {
  }
  func write_trampoline()
  
++// sigsetPreempt holds the signal the scheduler preempts threads with.
++var sigsetPreempt sigset = 1 << (sigPreempt - 1)
++
 +// syscall_msgSendTimeout arms a kernel timeout and sends, in one call on
 +// the system stack. Armed by a separate call, the timeout would be consumed
 +// by any kernel call the runtime made before the send, such as a lock or
 +// signal mask change while rescheduling, and the send would not be bounded.
++// The preemption signal is blocked meanwhile: arriving before the server
++// received the message, it would fail the send with EINTR.
 +//
 +//go:linkname syscall_msgSendTimeout syscall.msgSendTimeout
 +//go:nosplit
-+//go:cgo_unsafe_args
 +func syscall_msgSendTimeout(flags, notify, ntime, coid, smsg, sbytes, rmsg, rbytes uintptr) (r1, err uintptr) {
++	var old sigset
++	args := struct {
++		flags, notify, ntime, coid, smsg, sbytes, rmsg, rbytes uintptr
++		block, old                                             unsafe.Pointer
++		r1, err                                                uintptr
++	}{flags, notify, ntime, coid, smsg, sbytes, rmsg, rbytes, unsafe.Pointer(&sigsetPreempt), noescape(unsafe.Pointer(&old)), 0, 0}
 +	entersyscall()
-+	libcCall(unsafe.Pointer(abi.FuncPCABI0(msgsendtimeout_trampoline)), unsafe.Pointer(&flags))
++	libcCall(unsafe.Pointer(abi.FuncPCABI0(msgsendtimeout_trampoline)), unsafe.Pointer(&args))
 +	exitsyscall()
-+	return
++	return args.r1, args.err
 +}
 +func msgsendtimeout_trampoline()
 +
  func pipe2(flags int32) (r, w int32, errno int32) {
  	var p [2]int32
  	args := struct {
-@@ -566,6 +582,8 @@ func exitThread(wait *atomic.Uint32) {
+@@ -566,6 +592,8 @@ func exitThread(wait *atomic.Uint32) {
  //go:cgo_import_dynamic libc_read read "libc.so.6"
  //go:cgo_import_dynamic libc_write write "libc.so.6"
  //go:cgo_import_dynamic libc_pipe2 pipe2 "libc.so.6"
@@ -50,19 +61,24 @@ index 4152c28..3755497 100644
  //go:cgo_import_dynamic libc_timer_create timer_create "libc.so.6"
  //go:cgo_import_dynamic libc_timer_settime timer_settime "libc.so.6"
 diff --git a/src/runtime/sys_qnx_arm64.s b/src/runtime/sys_qnx_arm64.s
-index 4ac00f2..3c001e8 100644
+index 4ac00f2..e8d0c6c 100644
 --- a/src/runtime/sys_qnx_arm64.s
 +++ b/src/runtime/sys_qnx_arm64.s
-@@ -248,6 +248,40 @@ TEXT runtime·pipe2_trampoline(SB),NOSPLIT,$0
+@@ -248,6 +248,49 @@ TEXT runtime·pipe2_trampoline(SB),NOSPLIT,$0
  noerr:
  	RET
  
-+// msgsendtimeout_trampoline calls TimerTimeout(CLOCK_MONOTONIC, flags,
-+// notify, ntime, NULL) and then MsgSend(coid, smsg, sbytes, rmsg, rbytes)
++// msgsendtimeout_trampoline blocks the signals in block, calls
++// TimerTimeout(CLOCK_MONOTONIC, flags, notify, ntime, NULL) and then
++// MsgSend(coid, smsg, sbytes, rmsg, rbytes), and restores the signal mask,
 +// for runtime·syscall_msgSendTimeout. It stores MsgSend's result, or -1
 +// and errno if either call fails.
 +TEXT runtime·msgsendtimeout_trampoline(SB),NOSPLIT,$0
 +	MOVD	R0, R19			// pointer to args
++	MOVD	$0, R0			// SIG_BLOCK
++	MOVD	(8*8)(R19), R1		// block
++	MOVD	(9*8)(R19), R2		// old
++	CALL	libc_pthread_sigmask(SB)
 +	MOVD	$2, R0			// CLOCK_MONOTONIC
 +	MOVW	(0*8)(R19), R1		// flags
 +	MOVD	(1*8)(R19), R2		// notify
@@ -77,25 +93,29 @@ index 4ac00f2..3c001e8 100644
 +	MOVD	(6*8)(R19), R3		// rmsg
 +	MOVD	(7*8)(R19), R4		// rbytes
 +	CALL	libc_MsgSend(SB)
-+	MOVD	R0, (8*8)(R19)		// r1
++	MOVD	R0, (10*8)(R19)		// r1
 +	CMP	$-1, R0
-+	BNE	ok
++	BNE	restore
 +	B	errno
 +fail:
 +	MOVD	$-1, R0
-+	MOVD	R0, (8*8)(R19)		// r1
++	MOVD	R0, (10*8)(R19)		// r1
 +errno:
 +	CALL	libc___get_errno_ptr(SB)
 +	MOVW	(R0), R0
-+	MOVD	R0, (9*8)(R19)		// err
-+ok:
++	MOVD	R0, (11*8)(R19)		// err
++restore:
++	MOVD	$2, R0			// SIG_SETMASK
++	MOVD	(9*8)(R19), R1		// old
++	MOVD	$0, R2
++	CALL	libc_pthread_sigmask(SB)
 +	RET
 +
  TEXT runtime·setitimer_trampoline(SB),NOSPLIT,$0
  	MOVD	8(R0), R1		// arg 2 - new
  	MOVD	16(R0), R2		// arg 3 - old
 diff --git a/src/syscall/syscall_qnx.go b/src/syscall/syscall_qnx.go
-index 6f99ca6..3fb09cd 100644
+index 6f99ca6..b520f2d 100644
 --- a/src/syscall/syscall_qnx.go
 +++ b/src/syscall/syscall_qnx.go
 @@ -59,6 +59,7 @@ func rawSyscall6(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err Errno)
@@ -106,7 +126,7 @@ index 6f99ca6..3fb09cd 100644
  
  func syscall9(fn, a1, a2, a3, a4, a5, a6, a7, a8, a9 uintptr) (r1, r2 uintptr, err Errno) {
  	return syscall10(fn, a1, a2, a3, a4, a5, a6, a7, a8, a9, 0)
-@@ -765,6 +766,32 @@ func sendfile(outfd int, infd int, offset *int64, count int) (written int, err e
+@@ -765,6 +766,33 @@ func sendfile(outfd int, infd int, offset *int64, count int) (written int, err e
  //sys	NameClose(coid int) (err error) = SYS_name_close
  //sys	nameDetach(attach uintptr, flags uint32) (err error) = SYS_name_detach
  
@@ -115,7 +135,8 @@ index 6f99ca6..3fb09cd 100644
 +// NTO_TIMEOUT_REPLY). It fails with ETIMEDOUT when the timeout expires. The
 +// timeout is armed in the same call as the send: TimerTimeout called on its
 +// own applies to the thread's next kernel call, which in a Go program may
-+// not be the send.
++// not be the send. The runtime's preemption signal is held off meanwhile, so
++// it cannot interrupt the send with EINTR.
 +func MsgSendTimeout(coid int, smsg []byte, rmsg []byte, flags uint32, ns uint64) (status int64, err error) {
 +	var _p0, _p1 unsafe.Pointer
 +	if len(smsg) > 0 {
