@@ -29,17 +29,31 @@ start() { # name command...: start a program of ours and print its pid
 	shift
 	before=$(running "$name")
 	"$@" >> "$run/$name.log" 2>&1 &
+	# The shell can show a short-lived process of that name while it starts
+	# the program, so take the new pid only once it is the only one and has
+	# held for three looks in a row.
+	last=
+	seen=0
 	i=0
-	while [ $i -lt 50 ]; do
-		for p in $(running "$name"); do
-			echo "$before" | grep -qx "$p" && continue
-			echo "$p $name" >> "$pids"
-			echo "$p"
+	while [ $i -lt 100 ]; do
+		new=$(running "$name" | grep -vxF "$before")
+		if [ -n "$new" ] && [ "$(echo "$new" | wc -l)" -eq 1 ] && [ "$new" = "$last" ]; then
+			seen=$((seen + 1))
+		else
+			seen=0
+		fi
+		last=$new
+		if [ $seen -ge 2 ]; then
+			echo "$new $name" >> "$pids"
+			echo "$new"
 			return 0
-		done
+		fi
 		sleep 0.1
 		i=$((i + 1))
 	done
+	# Whatever did appear is ours, and goes at cleanup.
+	for p in $new; do echo "$p $name" >> "$pids"; done
+	echo "$name: expected one new process, found: $(echo $new)" >&2
 	tail -3 "$run/$name.log" >&2
 	return 1
 }
@@ -58,11 +72,22 @@ kill_ours() { # pid what: kill a process of ours and confirm it is gone
 	if owned "$1"; then bad "$2 (pid $1) still running"; else ok "$2 (pid $1) is gone"; fi
 }
 
+names="sensor gosensor bridge mochi" # the long-running programs
+
+strays() { # processes with a demo name that appeared during the run and were never recorded
+	for n in $names; do
+		for p in $(running "$n"); do
+			grep -qx "$p $n" "$run/before" "$pids" 2>/dev/null || echo "$p $n"
+		done
+	done
+}
+
 cleanup() {
 	trap - EXIT HUP INT TERM PIPE
 	while read -r p n; do
 		owned "$p" && kill -9 "$p" 2>/dev/null
 	done < "$pids"
+	[ -f "$run/before" ] && strays | while read -r p n; do kill -9 "$p" 2>/dev/null; done
 }
 
 # "stop" ends the processes an earlier run in this directory left, as
@@ -72,6 +97,10 @@ if [ "${1:-}" = stop ]; then
 	exit 0
 fi
 [ -s "$pids" ] && die "this directory already holds a run; use a new one"
+# What was running before: never ours, never signalled.
+for n in $names; do
+	for p in $(running "$n"); do echo "$p $n"; done
+done > "$run/before"
 
 trap cleanup EXIT
 trap 'cleanup; exit 129' HUP
@@ -120,6 +149,8 @@ watch_ok() { # seconds what: watch, and require steady readings with nothing mis
 }
 
 finish() { # name
+	s=$(strays)
+	[ -z "$s" ] || bad "processes this run started but did not record: $(echo $s)"
 	cleanup
 	echo
 	if [ $fails -eq 0 ]; then echo "$1 PASSED"; exit 0; fi
