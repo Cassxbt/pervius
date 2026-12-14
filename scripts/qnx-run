@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copies a QNX executable to the QEMU guest and runs it there, passing its
 # output and exit status through. Used as GORUN by syscall/mkerrors.sh.
+# Stopping it does not stop the program on the guest.
 #   qnx-run ./prog [args...]
 set -euo pipefail
 ssh="${PERVIUS_SSH:-$(cd "$(dirname "$0")/../vm" && pwd)/ssh.sh}"

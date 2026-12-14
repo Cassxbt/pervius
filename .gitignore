@@ -13,3 +13,6 @@ result*.txt
 /tests/**/bin/
 /tests/hello/hello
 /tests/upstream/out/
+
+# QNX installers are licensed downloads, never committed
+/qnx-setup-*.run

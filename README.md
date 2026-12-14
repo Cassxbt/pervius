@@ -21,17 +21,19 @@ Go for QNX 8.0. Pervius adds `GOOS=qnx` to the Go toolchain so Go programs build
 Requirements:
 - a QNX Software Development Platform 8.0 licence (the free QNX Everywhere licence works);
 - QNX's `qcc`: on Linux, source `qnxsdp-env.sh` and `scripts/qnx-cc` uses it directly; elsewhere, Docker runs it in a container;
+- QNX Software Center 2.0.4 for Linux (`qnx-setup-2.0.4-202501021438-linux.run`, from qnx.com with the same login), saved in this folder;
 - QEMU, `sshpass` and `jq`;
 - Go 1.24.6 or newer to bootstrap.
 
 ```
-env/setup-container.sh       # the qnx-build container
+env/setup-container.sh       # the qnx-build container (replaces one of that name)
+docker exec -it qnx-build bash "$PWD/qnx-setup-2.0.4-202501021438-linux.run" -- disable-auto-start  # QNX Software Center: accept its licence, Enter for ~/qnx
 docker exec -it qnx-build bash "$PWD/env/install-sdp.sh"       # your SDP, with your myQNX login
 docker exec -it qnx-build bash "$PWD/env/install-packages.sh"  # its QEMU target package
 scripts/fetch-go.sh          # clone Go 1.26.4, apply the patches, build the toolchain
 vm/make-image.sh             # QEMU image from your SDP, with QNX's mkqnximage
 vm/run-aarch64.sh &          # boot it; ssh is forwarded to 127.0.0.1:2222
-vm/ssh.sh uname -a           # answers once the guest is up
+vm/ssh.sh --wait && vm/ssh.sh uname -a  # once the guest is up
 (cd tests/hello && ../../scripts/pervius build -o hello .)  # a Go program for QNX 8.0 aarch64
 scripts/qnx-run tests/hello/hello                           # copy it to the guest and run it
 ```
