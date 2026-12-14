@@ -2,7 +2,7 @@
 # Builds Go's own tests for each package and runs them on the QNX guest,
 # one package at a time, as go test would: from a copy of the package's
 # directory with its sources and testdata.
-#   tests/upstream/run.sh [-x expected.txt] os net time:-tags=timetzdata ...
+#   tests/upstream/run.sh [-short] [-x expected.txt] os net time:-tags=timetzdata ...
 # Results go to tests/upstream/out: <pkg>.txt is the test's output, and
 # <pkg>.json its results as go tool test2json reads them.
 #
@@ -23,13 +23,21 @@ src="$root/go/src"
 go="$root/go/bin/go"
 out="$root/tests/upstream/out"
 expected=""
-usage() { echo "usage: $0 [-x expected.txt] package[:flags]..."; exit 2; }
-if [ "${1:-}" = "-x" ]; then
-	[ $# -ge 2 ] || usage
-	expected="$2"
-	shift 2
-	[ -f "$expected" ] && [ -r "$expected" ] || { echo "cannot read $expected"; exit 2; }
-fi
+short="" # -short runs the tests as go test -short does
+usage() { echo "usage: $0 [-short] [-x expected.txt] package[:flags]..."; exit 2; }
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-short) short=" -test.short"; shift ;;
+	-x)
+		[ $# -ge 2 ] || usage
+		expected="$2"
+		shift 2
+		[ -f "$expected" ] && [ -r "$expected" ] || { echo "cannot read $expected"; exit 2; }
+		;;
+	-*) usage ;;
+	*) break ;;
+	esac
+done
 [ $# -gt 0 ] || usage
 command -v jq >/dev/null || { echo "needs jq"; exit 2; }
 [ -x "$go" ] || { echo "no toolchain at $go: run scripts/fetch-go.sh"; exit 2; }
@@ -85,7 +93,7 @@ for arg in "$@"; do
 
 	# -test.v=test2json marks the test framework's own lines, so a test's
 	# output cannot be mistaken for a result.
-	"$ssh" "cd $dir && chmod +x $stage/$name.test && TMPDIR=$stage/tmp timeout -s KILL 1800 $stage/$name.test -test.v=test2json -test.timeout=25m > $stage/log 2>&1; echo \"exit=\$?\" >> $stage/log" &&
+	"$ssh" "cd $dir && chmod +x $stage/$name.test && TMPDIR=$stage/tmp timeout -s KILL 1800 $stage/$name.test -test.v=test2json$short -test.timeout=25m > $stage/log 2>&1; echo \"exit=\$?\" >> $stage/log" &&
 	"$ssh" "cat $stage/log" > "$log" || { infra "$pkg" "run or collection failed"; continue; }
 	rm -f "$bin"
 	sed '$d' "$log" | GOOS= GOARCH= "$go" tool test2json -p "$pkg" > "$events" || { infra "$pkg" "cannot read the results"; continue; }
