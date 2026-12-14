@@ -185,7 +185,7 @@ func identity() {
 	h, err := os.Hostname()
 	check("Hostname", err == nil && h != "", h, err)
 	exe, err := os.Executable()
-	check("Executable", err == nil && filepath.Base(exe) == "std", exe, err)
+	check("Executable", err == nil && filepath.IsAbs(exe) && filepath.Base(exe) == filepath.Base(os.Args[0]), exe, err)
 	wd, err := os.Getwd()
 	check("Getwd", err == nil && filepath.IsAbs(wd), wd, err)
 	check("Getpid", os.Getpid() > 0)
