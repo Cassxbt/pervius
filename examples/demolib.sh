@@ -27,6 +27,7 @@ owned() { # pid: true if this run started pid and it is still that program
 start() { # name command...: start a program of ours and print its pid
 	name=$1
 	shift
+	[ -e "$run/stopped" ] && return 1
 	before=$(running "$name")
 	"$@" >> "$run/$name.log" 2>&1 &
 	# The shell can show a short-lived process of that name while it starts
@@ -90,31 +91,38 @@ cleanup() {
 	[ -f "$run/before" ] && strays | while read -r p n; do kill -9 "$p" 2>/dev/null; done
 }
 
+identity() { # pid: its pid, name, session and start time, to tell it from a later process given the same pid
+	pidin -p "$1" times 2>/dev/null | awk -v p="$1" '$1 == p { print $1, $2, $3, $4, $5, $6 }'
+}
+
 # "stop" ends a run in this directory, as run-demo.sh does when it is
-# interrupted or loses the guest. The run may still be going: it is stopped
-# first, so its traps clean up what it started and it starts nothing more,
-# and then whatever it recorded is stopped here too.
+# interrupted or loses the guest. The run may still be going, or about to
+# start: the stopped mark keeps it from starting anything, the run itself is
+# stopped so its traps clean up what it started, and then whatever it
+# recorded is stopped here too.
 if [ "${1:-}" = stop ]; then
-	p=$(cat "$run/demo.pid" 2>/dev/null)
-	if [ -n "$p" ] && [ "$p" != $$ ] &&
-		pidin -p "$p" -f an 2>/dev/null | awk -v p="$p" '$1 == p && $2 ~ /sh$/ { f = 1 } END { exit !f }'; then
+	: > "$run/stopped"
+	id=$(cat "$run/demo.pid" 2>/dev/null)
+	p=${id%% *}
+	if [ -n "$id" ] && [ "$(identity "$p")" = "$id" ]; then
 		kill -TERM "$p" 2>/dev/null
-		i=0
-		while kill -0 "$p" 2>/dev/null && [ $i -lt 300 ]; do
+		end=$((SECONDS + 30))
+		while kill -0 "$p" 2>/dev/null && [ $SECONDS -lt $end ]; do
 			sleep 0.1
-			i=$((i + 1))
 		done
-		kill -KILL "$p" 2>/dev/null
+		[ "$(identity "$p")" = "$id" ] && kill -KILL "$p" 2>/dev/null
 	fi
 	cleanup
 	exit 0
 fi
+[ -e "$run/stopped" ] && die "this run was stopped before it began"
 [ -s "$pids" ] && die "this directory already holds a run; use a new one"
-# What was running before: never ours, never signalled.
+identity $$ > "$run/demo.pid.new" && mv "$run/demo.pid.new" "$run/demo.pid"
+# What was running before: never ours, never signalled. Written whole, so a
+# stop never reads half of it.
 for n in $names; do
 	for p in $(running "$n"); do echo "$p $n"; done
-done > "$run/before"
-echo $$ > "$run/demo.pid"
+done > "$run/before.new" && mv "$run/before.new" "$run/before"
 
 trap cleanup EXIT
 trap 'cleanup; exit 129' HUP
