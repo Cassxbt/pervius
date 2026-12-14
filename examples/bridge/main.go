@@ -81,6 +81,7 @@ func main() {
 
 	var (
 		conn     *msg.Conn
+		dialErr  string // the last failure to reach the service, logged once
 		last     reading
 		c        counts
 		setpoint int32 // the last one asked for, restored if the service restarts
@@ -110,8 +111,13 @@ func main() {
 				var err error
 				if conn, err = msg.Dial(service); err != nil {
 					c.Failures++
+					if err.Error() != dialErr {
+						dialErr = err.Error()
+						log.Printf("bridge: %v", err)
+					}
 					continue
 				}
+				dialErr = ""
 				c.Reconnects++
 				log.Printf("bridge: connected to %s", service)
 			}
