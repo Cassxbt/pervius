@@ -29,7 +29,9 @@ conn, err := msg.Dial("pervius-sensor")
 status, err := conn.SendTimeout(request, reply, 500*time.Millisecond)
 ```
 
-Each message starts with a little-endian `uint16` type of `0x200` or more; QNX uses the lower ones, and the server answers those itself. A goroutine blocked in `Receive` or `Send` holds one thread, not the scheduler: `tests/g4/msgcheck` keeps 100 of them blocked while timers run. A send that times out may still have been received by the server, so a client that retries should expect a request to have been carried out once without its reply.
+Each message starts with a little-endian `uint16` type of `0x200` or more; QNX uses the lower ones, and the server answers those itself. A goroutine blocked in `Receive` or `Send` holds one thread, not the scheduler: `tests/g4/msgcheck` keeps 100 of them blocked while timers run.
+
+`SendTimeout` arms the kernel timeout and sends in one call (patch 0026): armed separately, the timeout was consumed by the runtime's own kernel calls about once in a hundred sends, which then waited without bound. The timeout always holds until the server receives the request. After that, QNX leaves it to the server: a `msg` server answers a client that gave up with `ETIMEDOUT`, but a server that has stopped, or ignores the kernel's notice, holds the client until it replies. A request that timed out may still have been carried out, so a client that retries should expect that.
 
 `examples/` puts it to work on the guest:
 

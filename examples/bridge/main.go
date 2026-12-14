@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -62,7 +63,7 @@ func main() {
 		SetOnConnectHandler(func(c mqtt.Client) {
 			log.Printf("bridge: connected to %s", *broker)
 			c.Subscribe("pervius/sensor/setpoint", 1, func(_ mqtt.Client, m mqtt.Message) {
-				v, err := strconv.Atoi(string(m.Payload()))
+				v, err := strconv.ParseInt(string(m.Payload()), 10, 32)
 				if err != nil {
 					log.Printf("bridge: bad setpoint %q", m.Payload())
 					return
@@ -76,25 +77,34 @@ func main() {
 	client := mqtt.NewClient(opts)
 	client.Connect()
 
+	// Stop at once, even while a send waits on a service that has stopped
+	// answering.
+	var snapshot atomic.Pointer[counts]
+	snapshot.Store(&counts{})
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		s := <-stop
+		log.Printf("bridge: %v, stopping: %+v", s, *snapshot.Load())
+		client.Disconnect(250)
+		os.Exit(0)
+	}()
 
 	var (
 		conn     *msg.Conn
 		dialErr  string // the last failure to reach the service, logged once
 		last     reading
 		c        counts
-		setpoint int32 // the last one asked for, restored if the service restarts
+		setpoint int32 // the last one asked for, kept for a restarted service
+		have     bool  // whether one has been asked for
+		pending  bool  // whether the service may not have it yet
 	)
 	tick := time.NewTicker(*every)
 	defer tick.Stop()
 	for {
 		select {
-		case s := <-stop:
-			log.Printf("bridge: %v, stopping: %+v", s, c)
-			client.Disconnect(250)
-			return
 		case setpoint = <-setpoints:
+			have, pending = true, true
 			if conn == nil {
 				log.Printf("bridge: setpoint %d waits for the service", setpoint)
 				continue
@@ -105,6 +115,7 @@ func main() {
 				conn = nil
 				continue
 			}
+			pending = false
 			log.Printf("bridge: setpoint %d sent", setpoint)
 		case <-tick.C:
 			if conn == nil {
@@ -142,17 +153,22 @@ func main() {
 			case r.Pid != last.Pid:
 				c.Restarts++
 				log.Printf("bridge: service restarted: pid %d -> %d", last.Pid, r.Pid)
-				if setpoint != 0 && r.SetpointMC != setpoint {
-					if err := set(conn, setpoint); err == nil {
-						log.Printf("bridge: setpoint %d restored", setpoint)
-					}
-				}
 			case r.Seq <= last.Seq:
 				c.Duplicates++
 			case r.Seq != last.Seq+1:
 				c.Gaps += int(r.Seq - last.Seq - 1)
 			}
 			last = r
+			// A service that restarted, or missed a setpoint sent while it
+			// could not be reached, is given the last one asked for.
+			if have && (pending || r.SetpointMC != setpoint) {
+				if err := set(conn, setpoint); err == nil {
+					pending = false
+					log.Printf("bridge: setpoint %d restored", setpoint)
+				}
+			}
+			now := c
+			snapshot.Store(&now)
 			payload, _ := json.Marshal(struct {
 				reading
 				Bridge counts `json:"bridge"`

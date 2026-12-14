@@ -19,11 +19,12 @@ gone() { # pid name: kill -9, then confirm the process no longer exists
 	sleep 1
 	if kill -0 $1 2>/dev/null; then bad "$2 (pid $1) still running"; else ok "$2 (pid $1) is gone"; fi
 }
-watch_ok() { # seconds what: watch, and require readings with nothing missing or repeated
+watch_ok() { # seconds what: watch, and require steady readings with nothing missing or repeated
 	out=$(./watch -for ${1}s)
 	echo "$out"
+	n=$(echo "$out" | sed -n 's/^watch: \([0-9]*\) readings.*/\1/p')
+	if [ "${n:-0}" -lt $(($1 * 3)) ]; then bad "$2: only ${n:-0} readings"; return; fi
 	case "$out" in
-	*" 0 readings"*) bad "$2: no readings" ;;
 	*"missing 0, repeated 0"*) ok "$2" ;;
 	*) bad "$2: readings missing or repeated" ;;
 	esac
@@ -45,12 +46,15 @@ say "set the setpoint to 30 C over MQTT; the bridge sends it to the C service"
 ./watch -for 4s -set 30000
 ./sensorctl | grep -q "setpoint 30.000" && ok "the service has the new setpoint" || bad "setpoint not applied"
 
-say "the C service hangs for 5 s (SIGUSR1)"
+say "the C service hangs for 5 s (SIGUSR1); a new setpoint of 26 C arrives meanwhile"
 kill -USR1 $sensor
-sleep 7
+sleep 1
+./watch -for 1s -set 26000 > /dev/null
+sleep 6
 n=$(grep -c "timed out" bridge.log)
 [ "$n" -gt 0 ] && ok "the bridge timed out $n times instead of hanging" || bad "no timeouts seen"
 watch_ok 2 "readings resume after the hang"
+./sensorctl | grep -q "setpoint 26.000" && ok "the setpoint sent during the hang reached the service" || bad "the setpoint sent during the hang was lost"
 
 say "kill the C service; start the Go implementation of the same service"
 gone $sensor "C sensor service"
@@ -58,7 +62,7 @@ gosensor=$(start gosensor)
 echo "gosensor $gosensor"
 sleep 3
 grep -q "service restarted: pid $sensor -> $gosensor" bridge.log && ok "the bridge reconnected to the new service" || bad "no reconnect to pid $gosensor"
-grep -q "setpoint 30000 restored" bridge.log && ok "the bridge restored the setpoint" || bad "setpoint not restored"
+grep -q "setpoint 26000 restored" bridge.log && ok "the bridge restored the setpoint" || bad "setpoint not restored"
 watch_ok 3 "readings flow from the Go service"
 
 say "kill the bridge; the service keeps serving other clients"
