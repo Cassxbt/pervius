@@ -7,6 +7,7 @@ set -uo pipefail
 clt="$HOME/qnx/qnxsoftwarecenter/qnxsoftwarecenter_clt"
 packages="${PACKAGES:-com.qnx.qnx800.target.qemuvirt}"
 log="$(cd "$(dirname "$0")" && pwd)/install-packages.log"
+[ -x "$clt" ] || { echo "no QNX Software Center at $clt: install it first (see the README)"; exit 1; }
 
 read -rp "myQNX email: " user
 read -rsp "myQNX password (hidden, then Enter): " pass
@@ -14,15 +15,22 @@ echo
 
 "$clt" -myqnx.user "$user" -myqnx.password "$pass" \
   -installPackage "$packages" -destination "$HOME/qnx800" > "$log" 2>&1
+rc=$?
 unset pass
 
 if grep -q -i "authentication failed" "$log"; then
   echo "FAILED: myQNX rejected the email or password. Run this again and retype the password."
   exit 1
 fi
-if grep -q "^Error" "$log"; then
-  echo "FAILED: see $log"
+if [ $rc -ne 0 ] || grep -q "^Error" "$log"; then
+  echo "FAILED (exit $rc): see $log"
   exit 1
 fi
-"$clt" -listInstalled 2>/dev/null | grep -i -E "virtio|qemuvirt"
-echo "Done."
+# The installer can report success without installing: check each package.
+installed=$("$clt" -listInstalled 2>/dev/null | cut -d/ -f1) || { echo "FAILED: cannot list installed packages"; exit 1; }
+[ -n "${packages//[, ]/}" ] || { echo "FAILED: no packages named"; exit 1; }
+set -f
+for p in ${packages//,/ }; do
+  grep -qxF -- "${p%%/*}" <<< "$installed" || { echo "FAILED: $p is not installed; see $log"; exit 1; }
+done
+echo "Done: $packages"

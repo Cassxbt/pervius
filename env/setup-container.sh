@@ -6,7 +6,8 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/.." && pwd)"
 
-mkdir -p "$HOME/qnx800" "$HOME/qnx/qnxsoftwarecenter" "$HOME/.qnx"
+# Not ~/qnx/qnxsoftwarecenter: its installer refuses a directory that exists.
+mkdir -p "$HOME/qnx800" "$HOME/qnx" "$HOME/.qnx"
 
 docker build --platform linux/amd64 -t qnx800-slim \
   --build-arg USER_NAME="$(id -un)" \

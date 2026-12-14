@@ -5,6 +5,7 @@
 set -euo pipefail
 
 clt="$HOME/qnx/qnxsoftwarecenter/qnxsoftwarecenter_clt"
+[ -x "$clt" ] || { echo "no QNX Software Center at $clt: install it first (see the README)"; exit 1; }
 
 read -rp "myQNX email: " user
 read -rsp "myQNX password (hidden): " pass
@@ -17,4 +18,5 @@ echo
 unset pass
 
 "$clt" -listInstalledRoots
+test -f "$HOME/qnx800/qnxsdp-env.sh" || { echo "FAILED: no SDP at ~/qnx800"; exit 1; }
 echo "Done. SDP at ~/qnx800 (on the Mac: $HOME/qnx800 is bind-mounted)."
