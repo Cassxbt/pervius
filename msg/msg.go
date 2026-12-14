@@ -204,7 +204,9 @@ func (c *Conn) Close() error {
 
 // Send sends msg and waits for the reply, which is read into reply. It
 // returns the status the server replied with. A reply longer than reply is
-// cut to fit.
+// cut to fit. A signal the program handles (with os/signal) can end a send
+// early: with EINTR before the server has received it, or, from a msg
+// Server, with ETIMEDOUT after.
 func (c *Conn) Send(msg, reply []byte) (int64, error) {
 	// Sent like SendTimeout, with no practical limit, so that the
 	// scheduler's preemption signal is held off and cannot fail it.
