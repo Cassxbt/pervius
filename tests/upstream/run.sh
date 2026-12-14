@@ -89,13 +89,13 @@ for arg in "$@"; do
 
 	# Counts are of top-level tests; failures are compared at every depth.
 	counts=$(jq -rs '[.[] | select(.Test and (.Test | contains("/") | not)) | .Action] as $a |
-		"pass=\($a | map(select(. == "pass")) | length) fail=\($a | map(select(. == "fail")) | length) skip=\($a | map(select(. == "skip")) | length)"' "$events")
-	failed=$(jq -r 'select(.Action == "fail" and .Test) | .Test' "$events" | sort -u)
+		"pass=\($a | map(select(. == "pass")) | length) fail=\($a | map(select(. == "fail")) | length) skip=\($a | map(select(. == "skip")) | length)"' "$events") || { infra "$pkg" "result extraction failed"; continue; }
+	failed=$(jq -r 'select(.Action == "fail" and .Test) | .Test' "$events" | sort -u) || { infra "$pkg" "result extraction failed"; continue; }
 	[ "$counts" = "pass=0 fail=0 skip=0" ] && { infra "$pkg" "ran no tests"; continue; }
 	# A run that finished prints PASS or FAIL and exits 0 or 1. Anything
 	# else (a panic, the timeout, a cut-off log) is incomplete.
-	result=$(jq -r 'select(.Test == null and (.Action == "pass" or .Action == "fail")) | .Action' "$events" | tail -1)
-	code=$(tail -1 "$log" | sed -n 's/^exit=\([01]\)$/\1/p')
+	result=$(jq -r 'select(.Test == null and (.Action == "pass" or .Action == "fail")) | .Action' "$events" | tail -1) || { infra "$pkg" "result extraction failed"; continue; }
+	code=$(tail -1 "$log" | sed -n 's/^exit=\([01]\)$/\1/p') || { infra "$pkg" "result extraction failed"; continue; }
 	if [ -z "$result" ] || [ -z "$code" ]; then
 		infra "$pkg" "$counts, incomplete (ends: $result $(tail -1 "$log"))"
 		continue
@@ -113,25 +113,30 @@ for arg in "$@"; do
 
 	listed=""; maybe=""
 	if [ -n "$expected" ]; then
-		listed=$(awk -v p="$pkg" '$1 == p { print $2 }' "$expected" | sort -u)
-		maybe=$(awk -v p="$pkg" '$1 == p && $3 == "?" { print $2 }' "$expected" | sort -u)
+		listed=$(awk -v p="$pkg" '{ sub(/\r$/, "") } $1 == p { print $2 }' "$expected" | sort -u) || { infra "$pkg" "result extraction failed"; continue; }
+		maybe=$(awk -v p="$pkg" '{ sub(/\r$/, "") } $1 == p && $3 == "?" { print $2 }' "$expected" | sort -u) || { infra "$pkg" "result extraction failed"; continue; }
 	fi
-	unexpected=$(comm -23 <(echo "$failed" | sed '/^$/d') <(echo "$listed" | sed '/^$/d'))
-	# A listed test that did not fail: it passed, was skipped or is gone.
-	passed=$(comm -13 <(echo "$failed" | sed '/^$/d') <(echo "$listed" | sed '/^$/d'))
-	passed=$(comm -23 <(echo "$passed" | sed '/^$/d') <(echo "$maybe" | sed '/^$/d'))
+	# A comparison that fails must not look like an empty set.
+	printf '%s\n' "$failed" | sed '/^$/d' > "$work/failed" &&
+	printf '%s\n' "$listed" | sed '/^$/d' > "$work/listed" &&
+	printf '%s\n' "$maybe" | sed '/^$/d' > "$work/maybe" &&
+	unexpected=$(comm -23 "$work/failed" "$work/listed") &&
+	comm -13 "$work/failed" "$work/listed" > "$work/absent" &&
+	passed=$(comm -23 "$work/absent" "$work/maybe") &&
+	comm -12 "$work/failed" "$work/maybe" > "$work/matched" ||
+		{ infra "$pkg" "failure comparison failed"; continue; }
 	# A "?" test that failed must show its known error, in its own output
 	# or a subtest's.
 	other=""
 	while read -r t; do
 		[ -n "$t" ] || continue
-		text=$(P="$pkg" T="$t" awk '$1 == ENVIRON["P"] && $2 == ENVIRON["T"] && $3 == "?" { sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+\?[ \t]*/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$expected")
+		text=$(P="$pkg" T="$t" awk '$1 == ENVIRON["P"] && $2 == ENVIRON["T"] && $3 == "?" { sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+\?[ \t]*/, ""); sub(/[ \t\r]+$/, ""); print; exit }' "$expected") || { infra "$pkg" "result extraction failed"; continue 2; }
 		# jq -j: test2json splits long lines across events. Not grep -q: its
 		# early exit would fail jq, and so the pipeline.
 		[ -n "$text" ] &&
 			jq -j --arg t "$t" 'select(.Action == "output" and (.Test == $t or (.Test // "" | startswith($t + "/")))) | .Output' "$events" |
 			grep -F -- "$text" >/dev/null || other+=" $t"
-	done < <(comm -12 <(echo "$failed" | sed '/^$/d') <(echo "$maybe" | sed '/^$/d'))
+	done < "$work/matched"
 	note=""
 	[ -n "$unexpected" ] && note+=" FAILED: ${unexpected//$'\n'/ }."
 	[ -n "$other" ] && note+=" FAILED WITHOUT THE KNOWN ERROR:$other."
