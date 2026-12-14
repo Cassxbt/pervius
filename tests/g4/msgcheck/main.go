@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 
@@ -36,6 +37,9 @@ func serve(chid int, reply func(msg []byte) (int64, []byte, syscall.Errno)) {
 	for {
 		var info syscall.MsgInfo
 		rcvid, err := syscall.MsgReceive(chid, buf, &info)
+		if err == syscall.EINTR {
+			continue
+		}
 		if err != nil {
 			return
 		}
@@ -49,6 +53,13 @@ func serve(chid int, reply func(msg []byte) (int64, []byte, syscall.Errno)) {
 		}
 		syscall.MsgReply(rcvid, status, out)
 	}
+}
+
+// send is MsgSend with the runtime's own signals held off, which a bare
+// MsgSend does not do: the scheduler's preemption signal can fail it with
+// EINTR before the server receives the message.
+func send(coid int, msg, reply []byte) (int64, error) {
+	return syscall.MsgSendTimeout(coid, msg, reply, syscall.NTO_TIMEOUT_SEND|syscall.NTO_TIMEOUT_REPLY, math.MaxInt64)
 }
 
 func echo(msg []byte) (int64, []byte, syscall.Errno) {
@@ -70,7 +81,7 @@ func roundTrip() error {
 	for _, n := range []int{0, 1, 100, 4096, 60000} {
 		msg := bytes.Repeat([]byte{byte(n)}, n)
 		reply := make([]byte, n)
-		status, err := syscall.MsgSend(coid, msg, reply)
+		status, err := send(coid, msg, reply)
 		if err != nil {
 			return fmt.Errorf("%d bytes: %v", n, err)
 		}
@@ -93,7 +104,7 @@ func errorReply() error {
 		return err
 	}
 	defer syscall.ConnectDetach(coid)
-	if _, err := syscall.MsgSend(coid, []byte("x"), nil); err != syscall.EPERM {
+	if _, err := send(coid, []byte("x"), nil); err != syscall.EPERM {
 		return fmt.Errorf("got %v, want EPERM", err)
 	}
 	return nil
@@ -112,7 +123,7 @@ func names() error {
 		return fmt.Errorf("open: %v", err)
 	}
 	reply := make([]byte, 5)
-	_, err = syscall.MsgSend(coid, []byte("hello"), reply)
+	_, err = send(coid, []byte("hello"), reply)
 	syscall.NameClose(coid)
 	if err != nil || string(reply) != "hello" {
 		syscall.NameDetach(attach)
@@ -168,10 +179,8 @@ func deadServer() error {
 	}
 	defer syscall.ConnectDetach(coid)
 	syscall.ChannelDestroy(chid)
-	if _, err := syscall.MsgSend(coid, []byte("x"), nil); err == nil {
-		return fmt.Errorf("send to a destroyed channel succeeded")
-	} else {
-		fmt.Printf("     (send to a destroyed channel: %v)\n", err)
+	if _, err := send(coid, []byte("x"), nil); err != syscall.EBADF {
+		return fmt.Errorf("send to a destroyed channel: %v, want EBADF", err)
 	}
 	return nil
 }
@@ -220,6 +229,9 @@ func blocked() error {
 			buf := make([]byte, 8)
 			for {
 				rcvid, err := syscall.MsgReceive(chid, buf, nil)
+				if err == syscall.EINTR {
+					continue
+				}
 				if err != nil {
 					return
 				}
@@ -250,7 +262,7 @@ func blocked() error {
 		return err
 	}
 	for i := 0; i < 1000; i++ {
-		if _, err := syscall.MsgSend(coid, []byte("x"), nil); err != nil {
+		if _, err := send(coid, []byte("x"), nil); err != nil {
 			return err
 		}
 	}
