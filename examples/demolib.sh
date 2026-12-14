@@ -1,0 +1,128 @@
+# Shared by demo.sh and policy-demo.sh, which source it. A run lives in its
+# own directory (run-demo.sh makes one) and signals only the processes it
+# started: each is found by name when it appears, recorded in $run/pids, and
+# checked again by pid and name before it is signalled. On QNX a background
+# job's $! is the shell that spawns the program, not the program.
+
+run=$(cd "$(dirname "$0")" && pwd)
+cd "$run" || exit 2
+pids="$run/pids"
+fails=0
+touch "$pids"
+
+say() { echo; echo "== $*"; }
+ok() { echo "ok   $*"; }
+bad() { echo "FAIL $*"; fails=$((fails + 1)); }
+die() { echo "INCOMPLETE $*"; exit 2; }
+
+running() { # name: pids of processes named ./name
+	pidin -f an | awk -v n="./$1" '$2 == n { print $1 }'
+}
+
+owned() { # pid: true if this run started pid and it is still that program
+	n=$(awk -v p="$1" '$1 == p { print $2 }' "$pids")
+	[ -n "$n" ] && running "$n" | grep -qx "$1"
+}
+
+start() { # name command...: start a program of ours and print its pid
+	name=$1
+	shift
+	before=$(running "$name")
+	"$@" >> "$run/$name.log" 2>&1 &
+	i=0
+	while [ $i -lt 50 ]; do
+		for p in $(running "$name"); do
+			echo "$before" | grep -qx "$p" && continue
+			echo "$p $name" >> "$pids"
+			echo "$p"
+			return 0
+		done
+		sleep 0.1
+		i=$((i + 1))
+	done
+	tail -3 "$run/$name.log" >&2
+	return 1
+}
+
+kill_ours() { # pid what: kill a process of ours and confirm it is gone
+	if ! owned "$1"; then
+		bad "$2 (pid $1) is not running, or not ours"
+		return
+	fi
+	kill -9 "$1" || { bad "could not signal $2 (pid $1)"; return; }
+	i=0
+	while owned "$1" && [ $i -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if owned "$1"; then bad "$2 (pid $1) still running"; else ok "$2 (pid $1) is gone"; fi
+}
+
+cleanup() {
+	trap - EXIT HUP INT TERM PIPE
+	while read -r p n; do
+		owned "$p" && kill -9 "$p" 2>/dev/null
+	done < "$pids"
+}
+
+# "stop" ends the processes an earlier run in this directory left, as
+# run-demo.sh does when it is interrupted or loses the guest.
+if [ "${1:-}" = stop ]; then
+	cleanup
+	exit 0
+fi
+[ -s "$pids" ] && die "this directory already holds a run; use a new one"
+
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 141' PIPE
+
+# Refuse to run beside another sensor service or broker: this run could
+# not tell their traffic from its own.
+[ -e /dev/name/local/pervius-sensor ] && die "another pervius-sensor service is running"
+./watch -for 0s > /dev/null 2>&1 && die "another MQTT broker is listening on 127.0.0.1:1883"
+
+reads=0 # native reads this run has made of the service
+reader=./sensorctl # how this run reads the service; the policy demo needs a permitted type
+
+sensor_state() { # pid setpoint: one native read from the service with pid, showing setpoint
+	reads=$((reads + 1))
+	out=$($reader) || return 1
+	echo "$out" | awk -v pid="$1" -v sp="$2" '
+		NF == 10 && $1 == "seq" && $3 == "pid" && $4 == pid && $8 == "setpoint" && $9 == sp && $10 == "C" { found++ }
+		END { exit !(NR == 1 && found == 1) }'
+}
+
+wait_state() { # pid setpoint what: retry the native read for up to 5 s
+	i=0
+	while [ $i -lt 25 ]; do
+		if sensor_state "$1" "$2"; then
+			ok "$3: $out"
+			return
+		fi
+		sleep 0.2
+		i=$((i + 1))
+	done
+	bad "$3: expected pid $1 with setpoint $2, got: ${out:-nothing}"
+}
+
+watch_ok() { # seconds what: watch, and require steady readings with nothing missing or repeated
+	out=$(./watch -for ${1}s) || { echo "$out"; bad "$2: watch failed"; return; }
+	echo "$out"
+	n=$(echo "$out" | sed -n 's/^watch: \([0-9]*\) readings.*/\1/p')
+	if [ "${n:-0}" -lt $(($1 * 3)) ]; then bad "$2: only ${n:-0} readings"; return; fi
+	case "$out" in
+	*"missing 0, repeated 0"*) ok "$2" ;;
+	*) bad "$2: readings missing or repeated" ;;
+	esac
+}
+
+finish() { # name
+	cleanup
+	echo
+	if [ $fails -eq 0 ]; then echo "$1 PASSED"; exit 0; fi
+	echo "$1 FAILED: $fails"
+	exit 1
+}
