@@ -90,9 +90,22 @@ cleanup() {
 	[ -f "$run/before" ] && strays | while read -r p n; do kill -9 "$p" 2>/dev/null; done
 }
 
-# "stop" ends the processes an earlier run in this directory left, as
-# run-demo.sh does when it is interrupted or loses the guest.
+# "stop" ends a run in this directory, as run-demo.sh does when it is
+# interrupted or loses the guest. The run may still be going: it is stopped
+# first, so its traps clean up what it started and it starts nothing more,
+# and then whatever it recorded is stopped here too.
 if [ "${1:-}" = stop ]; then
+	p=$(cat "$run/demo.pid" 2>/dev/null)
+	if [ -n "$p" ] && [ "$p" != $$ ] &&
+		pidin -p "$p" -f an 2>/dev/null | awk -v p="$p" '$1 == p && $2 ~ /sh$/ { f = 1 } END { exit !f }'; then
+		kill -TERM "$p" 2>/dev/null
+		i=0
+		while kill -0 "$p" 2>/dev/null && [ $i -lt 300 ]; do
+			sleep 0.1
+			i=$((i + 1))
+		done
+		kill -KILL "$p" 2>/dev/null
+	fi
 	cleanup
 	exit 0
 fi
@@ -101,6 +114,7 @@ fi
 for n in $names; do
 	for p in $(running "$n"); do echo "$p $n"; done
 done > "$run/before"
+echo $$ > "$run/demo.pid"
 
 trap cleanup EXIT
 trap 'cleanup; exit 129' HUP

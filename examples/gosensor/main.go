@@ -1,6 +1,8 @@
 // Gosensor serves pervius-sensor like examples/sensor, but in Go, with the
 // msg package: the same native clients (sensorctl, the bridge) work with
-// either. Each request is answered on its own goroutine.
+// either. Each request is answered on its own goroutine. One difference: a
+// message longer than 64 bytes is refused (EMSGSIZE), where the C service
+// reads its start.
 //
 //	gosensor
 package main
@@ -52,7 +54,8 @@ func main() {
 		buf := make([]byte, 64)
 		req, err := srv.Receive(buf)
 		if errors.Is(err, msg.ErrClosed) {
-			// Let requests already received be answered before reporting.
+			// Wait for the handlers, whose replies now fail, so the count
+			// is final.
 			handlers.Wait()
 			mu.Lock()
 			log.Printf("gosensor: closed after %d reads", seq)
@@ -77,6 +80,9 @@ func handle(req *msg.Request, mu *sync.Mutex, seq *uint32, value, setpoint *int3
 	defer mu.Unlock()
 	switch binary.LittleEndian.Uint16(req.Msg) {
 	case sensorRead:
+		if len(req.Msg) < 4 {
+			return req.Error(syscall.EINVAL)
+		}
 		*seq++
 		// Wider arithmetic: the difference of two int32s can overflow.
 		*value += int32((int64(*setpoint)-int64(*value))/8) + rand.Int32N(201) - 100
