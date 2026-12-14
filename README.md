@@ -5,7 +5,7 @@ Go for QNX 8.0. Pervius adds `GOOS=qnx` to the Go toolchain so Go programs build
 > Work in progress, tested on QNX 8.0 for aarch64 in QEMU.
 > - **Runtime and standard library run on QNX:** files, directories, processes, signals, time, TCP and HTTP.
 > - **Real application:** [Mochi MQTT](https://github.com/mochi-mqtt/server) builds and runs on QNX with no changes to its source.
-> - **QNX message passing from Go:** the `msg` package lets Go programs serve and call native QNX services by name. A native C service, a Go bridge and unmodified Mochi recover from each other's failures, and a QNX security policy decides which processes may reach the service.
+> - **QNX message passing from Go:** the `msg` package lets Go programs serve and call native QNX services by name. A native C service, a Go bridge and unmodified Mochi recover from each other's failures, and a QNX security policy decides which processes may open the service's channel.
 
 ## How it works
 
@@ -29,9 +29,11 @@ conn, err := msg.Dial("pervius-sensor")
 status, err := conn.SendTimeout(request, reply, 500*time.Millisecond)
 ```
 
-Each message starts with a little-endian `uint16` type of `0x200` or more; QNX uses the lower ones, and the server answers those itself. A goroutine blocked in `Receive` or `Send` holds one thread, not the scheduler: `tests/g4/msgcheck` keeps 100 of them blocked while timers run.
+Each message starts with a little-endian `uint16` type of `0x200` or more; QNX uses the lower ones. The server accepts QNX's open message itself and refuses the other low types with `ENOSYS`. A goroutine blocked in `Receive` or `Send` holds one thread, not the scheduler: `tests/g4/msgcheck` keeps 100 of them blocked while timers run.
 
-`SendTimeout` arms the kernel timeout and sends in one call (patch 0026): armed separately, the timeout was consumed by the runtime's own kernel calls about once in a hundred sends, which then waited without bound. The timeout always holds until the server receives the request. After that, QNX leaves it to the server: a `msg` server answers a client that gave up with `ETIMEDOUT`, but a server that has stopped, or ignores the kernel's notice, holds the client until it replies. A request that timed out may still have been carried out, so a client that retries should expect that.
+`SendTimeout` arms the kernel timeout and sends in one call (patch 0026): armed separately, the timeout was consumed by the runtime's own kernel calls about once in a hundred sends, which then waited without bound. The runtime's own signals (preemption and profiling) are held off during the call, so they cannot fail a send with `EINTR`; a signal the program itself handles still can. The timeout always holds until the server receives the request. After that, QNX leaves it to the server: while a goroutine is in `Receive`, a `msg` server releases a client that gave up with the kernel's reason (`ETIMEDOUT`), after checking with the kernel (`MsgInfo`, patch 0027) that the client really asked, so another client cannot cancel it with a forged notice. A server that has stopped receiving, or ignores the notice, holds the client until it replies. A request that timed out may still have been carried out, so a client that retries should expect that. Nothing is ever sent twice.
+
+A request is answered once. A closed `Conn` refuses further use and never touches a connection opened after it; `Close` does not interrupt a send in progress, and the connection is released when that send returns.
 
 `examples/` puts it to work on the guest:
 
@@ -44,9 +46,15 @@ Each message starts with a little-endian `uint16` type of `0x200` or more; QNX u
 | Mochi MQTT v2.7.9 | Go | The broker, built from its own source, unmodified |
 | `watch` | Go | Checks the readings that reach MQTT |
 
-`examples/run-demo.sh` builds them, copies them to the guest and runs `examples/demo.sh`, which breaks each part in turn and checks the rest by process id: the C service hangs (the bridge times out instead of hanging), is killed and replaced by the Go service (the bridge reconnects and restores the setpoint), the bridge is killed (the service keeps serving the C client), and Mochi is killed and restarted. Readings that reach MQTT are counted for gaps and repeats throughout.
+`examples/run-demo.sh` builds them, copies them into a new directory on the guest and runs `examples/demo.sh`, which breaks each part in turn and checks the rest by process id: the C service hangs (the bridge times out instead of hanging, and a setpoint sent meanwhile still arrives), is killed and replaced by the Go service (the bridge reconnects and sends the setpoint again, and `sensorctl` then reads it from the Go service itself), the bridge is killed (the service keeps serving the C client), and Mochi is killed and restarted. After each step, `watch` checks that readings reach MQTT steadily with none missing or repeated in its window. Readings are not stored while the service, bridge or broker is down, so the stream has gaps across each failure; the bridge counts them.
 
-`vm/make-image.sh --secpol=secure` builds an image that enforces `vm/secpol/policy.txt`. There the sensor runs as `sensor_t` and the bridge as `bridge_t`, which may connect to it. `examples/run-demo.sh --policy` shows `sensorctl` refused with `EPERM` when started as `intruder_t` or as the login user, and the Go bridge refused when started as `intruder_t`, while the allowed bridge's readings carry on. On an image built with `--secpol=open`, which enforces nothing, the same script fails, as it should. The policy is `vm/secpol/base.txt` plus the rules QNX's `secpolgenerate` recorded while the system and the demo ran in open mode.
+The demo signals only the processes it started, checked by process id and name, refuses to run beside another `pervius-sensor` service or MQTT broker, and stops its processes if interrupted. It fails if the Go service accepts a setpoint without applying it, or if `sensorctl` is missing.
+
+`vm/make-image.sh --secpol=secure` builds an image that enforces `vm/secpol/policy.txt`. There the sensor runs as `sensor_t` and the bridge as `bridge_t`, which may connect to it. `examples/run-demo.sh --policy` checks each process's type, then has `sensorctl` as `bridge_t` read and set 25 C, and the same `sensorctl` refused with `EPERM` when started as `intruder_t` (setting 99 C, then reading) or as the login user, and the Go bridge refused when started as `intruder_t`. The setpoint stays at 25 C. A `watch` subscribed throughout sees the allowed bridge's readings carry on, and the only gaps in the sensor's sequence numbers are the demo's own permitted reads, so no refused request reached the service. On an image built with `--secpol=open`, which enforces nothing, the same script fails, as it should. The policy is `vm/secpol/base.txt` plus the rules QNX's `secpolgenerate` recorded while the system and the demo ran in open mode, with three changes its header lists.
+
+The policy decides which types may open the sensor's channel, and nothing more. All the demo's processes run as the login user, so they can signal each other: `intruder_t` can kill the sensor. And the bridge acts for anyone who can publish to the broker, which here accepts anyone on the guest, so `intruder_t` can change the setpoint through MQTT. A system would guard the broker with its own authentication and run its clients as different users.
+
+`vm/aarch64` holds one image at a time. To switch, stop the guest (`kill` the `qemu-system-aarch64` process, or `kill %1` in the shell that started it), remove `vm/aarch64`, and build the other. The plain demo needs the default image; on a secure one it stops and says so.
 
 Go is not a hard real-time language: timing-critical work belongs in native QNX processes, and Go serves them.
 
@@ -78,7 +86,8 @@ Tests:
 - `tests/g3/mqtt` is an MQTT client for a round trip through Mochi MQTT.
 - `tests/g3/rootlimit` shows the `os.Root` limit below.
 - `tests/qnx-run/check.sh` checks that `scripts/qnx-run` passes arguments and exit status intact.
-- `tests/g4/msgcheck` checks message passing: round trips up to 60,000 bytes, error replies, names, a send timeout, a dead server, pulses, and 100 goroutines blocked in `MsgReceive`.
+- `tests/g4/msgcheck` checks the kernel calls and `msg` together: round trips up to 60,000 bytes, error replies, names, a send timeout, a dead server, pulses, 100 goroutines blocked in `MsgReceive`, 1,000 sends that must all time out under load, a server with a small buffer, and a closed server that takes no one else's messages.
+- `msg` has its own tests (`(cd msg && ../scripts/pervius test -c -o /tmp/msg.test .) && scripts/qnx-run /tmp/msg.test`): connection lifetimes, closing while a send is in progress, a server closed while receiving, release with the kernel's reason, a forged unblock, QNX's own messages, and answering once.
 - `examples/run-demo.sh` and `examples/run-demo.sh --policy` run the demos above.
 
 The `tests/g2` programs and `tests/g3/sys` and `edge` call unexported functions, so build them with `-ldflags=-checklinkname=0`.
