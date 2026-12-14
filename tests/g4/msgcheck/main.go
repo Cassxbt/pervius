@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+
+	"github.com/cassxbt/pervius/msg"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -144,7 +146,7 @@ func sendTimeout() error {
 	}
 	defer syscall.ConnectDetach(coid)
 	start := time.Now()
-	_, err = sendWithin(coid, []byte("x"), nil, 200*time.Millisecond)
+	_, err = syscall.MsgSendTimeout(coid, []byte("x"), nil, syscall.NTO_TIMEOUT_SEND|syscall.NTO_TIMEOUT_REPLY, uint64(200*time.Millisecond))
 	took := time.Since(start)
 	if err != syscall.ETIMEDOUT {
 		return fmt.Errorf("got %v after %v, want ETIMEDOUT", err, took)
@@ -153,19 +155,6 @@ func sendTimeout() error {
 		return fmt.Errorf("timed out after %v, want about 200ms", took)
 	}
 	return nil
-}
-
-// sendWithin arms a kernel timeout for the next blocking call on this
-// thread, then sends. The thread must not change in between.
-func sendWithin(coid int, msg, reply []byte, d time.Duration) (int64, error) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	ev := syscall.Sigevent{Notify: syscall.SIGEV_UNBLOCK}
-	ns := uint64(d)
-	if err := syscall.TimerTimeout(syscall.CLOCK_MONOTONIC, syscall.NTO_TIMEOUT_SEND|syscall.NTO_TIMEOUT_REPLY, &ev, &ns, nil); err != nil {
-		return 0, err
-	}
-	return syscall.MsgSend(coid, msg, reply)
 }
 
 func deadServer() error {
@@ -274,6 +263,150 @@ func blocked() error {
 	return nil
 }
 
+// timeoutsUnderLoad sends with a timeout from many goroutines at once, to
+// a channel nobody receives on, while the collector runs. Every send must
+// time out: one that does not was left unbounded.
+func timeoutsUnderLoad() error {
+	const n = 200
+	chid, err := syscall.ChannelCreate(0)
+	if err != nil {
+		return err
+	}
+	defer syscall.ChannelDestroy(chid)
+	coid, err := syscall.ConnectAttach(syscall.ND_LOCAL_NODE, os.Getpid(), chid, syscall.NTO_SIDE_CHANNEL, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.ConnectDetach(coid)
+	stop := make(chan bool)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				runtime.GC()
+				_ = make([]byte, 1<<20)
+			}
+		}
+	}()
+	defer close(stop)
+	results := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			for j := 0; j < 5; j++ {
+				runtime.Gosched()
+				_, err := syscall.MsgSendTimeout(coid, []byte("x"), nil, syscall.NTO_TIMEOUT_SEND|syscall.NTO_TIMEOUT_REPLY, uint64(10*time.Millisecond))
+				if err != syscall.ETIMEDOUT {
+					results <- fmt.Errorf("send %d: %v", j, err)
+					return
+				}
+			}
+			results <- nil
+		}()
+	}
+	deadline := time.After(10 * time.Second)
+	for i := 0; i < n; i++ {
+		select {
+		case err := <-results:
+			if err != nil {
+				return err
+			}
+		case <-deadline:
+			return fmt.Errorf("%d of %d goroutines still blocked after 10 s", n-i, n)
+		}
+	}
+	return nil
+}
+
+// smallBuffers serves with an 8-byte buffer, which a pulse would overflow,
+// while clients connect, send and disconnect.
+func smallBuffers() error {
+	name := fmt.Sprintf("pervius-msgcheck-small-%d", os.Getpid())
+	srv, err := msg.Listen(name)
+	if err != nil {
+		return err
+	}
+	defer srv.Close()
+	failed := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 8)
+		for {
+			req, err := srv.Receive(buf)
+			if err != nil {
+				if err != msg.ErrClosed {
+					failed <- err
+				}
+				return
+			}
+			req.Reply(int64(len(req.Msg)), req.Msg)
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		conn, err := msg.Dial(name)
+		if err != nil {
+			return err
+		}
+		reply := make([]byte, 4)
+		status, err := conn.SendTimeout([]byte{0, 2, 1, 2}, reply, time.Second)
+		conn.Close()
+		if err != nil || status != 4 {
+			return fmt.Errorf("round %d: status %d, %v", i, status, err)
+		}
+	}
+	select {
+	case err := <-failed:
+		return fmt.Errorf("server stopped: %v", err)
+	default:
+	}
+	return nil
+}
+
+// closedServer checks that Receive on a closed server does not take
+// messages meant for a new server that was given the same channel id.
+func closedServer() error {
+	name := fmt.Sprintf("pervius-msgcheck-closed-%d", os.Getpid())
+	old, err := msg.Listen(name)
+	if err != nil {
+		return err
+	}
+	old.Close()
+	srv, err := msg.Listen(name)
+	if err != nil {
+		return err
+	}
+	defer srv.Close()
+	stale := make(chan error, 1)
+	go func() {
+		_, err := old.Receive(make([]byte, 64))
+		stale <- err
+	}()
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			req, err := srv.Receive(buf)
+			if err != nil {
+				return
+			}
+			req.Reply(7, nil)
+		}
+	}()
+	if err := <-stale; err != msg.ErrClosed {
+		return fmt.Errorf("Receive on a closed server: %v", err)
+	}
+	conn, err := msg.Dial(name)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	for i := 0; i < 20; i++ {
+		if status, err := conn.SendTimeout([]byte{0, 2}, nil, time.Second); err != nil || status != 7 {
+			return fmt.Errorf("send %d: status %d, %v", i, status, err)
+		}
+	}
+	return nil
+}
+
 func main() {
 	check("round trip, 0 to 60000 bytes", roundTrip())
 	check("error reply", errorReply())
@@ -282,6 +415,9 @@ func main() {
 	check("dead server", deadServer())
 	check("pulse", pulses())
 	check("100 goroutines blocked in MsgReceive", blocked())
+	check("1000 sends with a timeout under load all time out", timeoutsUnderLoad())
+	check("msg: an 8-byte receive buffer survives disconnects", smallBuffers())
+	check("msg: a closed server takes no one else's messages", closedServer())
 	if failed {
 		os.Exit(1)
 	}

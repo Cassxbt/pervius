@@ -5,15 +5,15 @@
 // a client opens the name and sends, blocking until the server replies.
 //
 // Every message starts with a little-endian uint16 type. QNX reserves the
-// types below MinType for its own messages, such as the one a client's
-// Dial sends, which the server answers itself.
+// types below MinType for its own messages, which the server answers
+// itself.
 package msg
 
 import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"runtime"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -22,7 +22,7 @@ import (
 // MinType is the lowest message type an application may use.
 const MinType = 0x200
 
-const ioConnect = 0x100 // _IO_CONNECT: sent by name_open
+const ioConnect = 0x100 // _IO_CONNECT
 
 // ErrClosed is returned by Receive after Close.
 var ErrClosed = errors.New("msg: server closed")
@@ -33,6 +33,9 @@ type Server struct {
 	attach uintptr
 	chid   int
 	closed atomic.Bool
+
+	mu      sync.Mutex
+	pending map[int64]int32 // requests not yet answered: rcvid to the client's server connection
 }
 
 // Listen registers name under /dev/name/local.
@@ -41,7 +44,7 @@ func Listen(name string) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("msg: listen %s: %w", name, err)
 	}
-	return &Server{name: name, attach: attach, chid: chid}, nil
+	return &Server{name: name, attach: attach, chid: chid, pending: map[int64]int32{}}, nil
 }
 
 // Close removes the name. A Receive in progress returns ErrClosed.
@@ -61,61 +64,103 @@ type Request struct {
 	Msg   []byte // the message, in the buffer passed to Receive
 	Pid   int    // the sender's process
 	rcvid int64
+	srv   *Server
 }
 
 // Receive waits for the next request and reads it into buf. A message
 // longer than buf is refused with EMSGSIZE, and one shorter than its type
-// with EINVAL. A client that gives up on a request while waiting for the
-// reply gets ETIMEDOUT; a later Reply to it fails.
+// with EINVAL.
+//
+// The channel asks the kernel to tell the server when a waiting client
+// gives up, as with Conn.SendTimeout; Receive then answers that client's
+// request with ETIMEDOUT, and a later Reply to it fails. Requests are only
+// answered this way while some goroutine is in Receive.
 func (s *Server) Receive(buf []byte) (*Request, error) {
+	// A pulse is larger than a short message; receive into room for one.
+	in := buf
+	if len(in) < syscall.SizeofPulse {
+		in = make([]byte, syscall.SizeofPulse)
+	}
 	for {
-		var info syscall.MsgInfo
-		rcvid, err := syscall.MsgReceive(s.chid, buf, &info)
 		if s.closed.Load() {
 			return nil, ErrClosed
 		}
+		var info syscall.MsgInfo
+		rcvid, err := syscall.MsgReceive(s.chid, in, &info)
 		if err == syscall.EINTR {
 			continue
 		}
 		if err != nil {
+			if s.closed.Load() {
+				return nil, ErrClosed
+			}
 			return nil, fmt.Errorf("msg: receive %s: %w", s.name, err)
 		}
 		if rcvid == 0 {
-			s.pulse(buf)
+			s.pulse(in)
 			continue
+		}
+		if s.closed.Load() {
+			// The channel id may already belong to another server.
+			syscall.MsgError(rcvid, int(syscall.ECONNRESET))
+			return nil, ErrClosed
 		}
 		switch n := int(info.Srcmsglen); {
 		case n > len(buf):
 			syscall.MsgError(rcvid, int(syscall.EMSGSIZE))
 		case n < 2:
 			syscall.MsgError(rcvid, int(syscall.EINVAL))
-		case binary.LittleEndian.Uint16(buf) == ioConnect:
+		case binary.LittleEndian.Uint16(in) == ioConnect:
 			syscall.MsgReply(rcvid, 0, nil)
-		case binary.LittleEndian.Uint16(buf) < MinType:
+		case binary.LittleEndian.Uint16(in) < MinType:
 			syscall.MsgError(rcvid, int(syscall.ENOSYS))
 		default:
-			return &Request{Msg: buf[:n], Pid: int(info.Pid), rcvid: rcvid}, nil
+			copy(buf, in[:n])
+			s.mu.Lock()
+			s.pending[rcvid] = info.Scoid
+			s.mu.Unlock()
+			return &Request{Msg: buf[:n], Pid: int(info.Pid), rcvid: rcvid, srv: s}, nil
 		}
 	}
 }
 
 // pulse handles the kernel's notices on the channel name_attach made.
-func (s *Server) pulse(buf []byte) {
-	if len(buf) < syscall.SizeofPulse {
-		return
-	}
-	switch code := int8(buf[4]); code {
+func (s *Server) pulse(p []byte) {
+	scoid := int32(binary.LittleEndian.Uint32(p[16:20]))
+	switch int8(p[4]) {
 	case syscall.PULSE_CODE_DISCONNECT:
 		// A client is gone: release its server connection.
-		syscall.ConnectDetach(int(int32(binary.LittleEndian.Uint32(buf[16:20]))))
+		syscall.ConnectDetach(int(scoid))
 	case syscall.PULSE_CODE_UNBLOCK:
-		// A client's timeout fired while it waited for the reply.
-		syscall.MsgError(int64(binary.LittleEndian.Uint64(buf[8:16])), int(syscall.ETIMEDOUT))
+		// A client's timeout fired while it waited for the reply. Only the
+		// kernel's notice carries the scoid of the client that sent the
+		// request; any client can send a pulse with this code.
+		rcvid := int64(binary.LittleEndian.Uint64(p[8:16]))
+		s.mu.Lock()
+		owner, ok := s.pending[rcvid]
+		if ok && owner == scoid {
+			delete(s.pending, rcvid)
+		}
+		s.mu.Unlock()
+		if ok && owner == scoid {
+			syscall.MsgError(rcvid, int(syscall.ETIMEDOUT))
+		}
 	}
 }
 
-// Reply unblocks the sender, which receives status and data.
+func (r *Request) done() {
+	r.srv.mu.Lock()
+	delete(r.srv.pending, r.rcvid)
+	r.srv.mu.Unlock()
+}
+
+// Reply unblocks the sender, which receives status and data. A status of
+// -1 would read as a failure to the sender, so it is refused.
 func (r *Request) Reply(status int64, data []byte) error {
+	if status == -1 {
+		return fmt.Errorf("msg: reply: status -1 is reserved for errors")
+	}
+	r.done()
 	if err := syscall.MsgReply(r.rcvid, status, data); err != nil {
 		return fmt.Errorf("msg: reply: %w", err)
 	}
@@ -124,6 +169,7 @@ func (r *Request) Reply(status int64, data []byte) error {
 
 // Error unblocks the sender, whose Send returns errno.
 func (r *Request) Error(errno syscall.Errno) error {
+	r.done()
 	if err := syscall.MsgError(r.rcvid, int(errno)); err != nil {
 		return fmt.Errorf("msg: reply: %w", err)
 	}
@@ -151,7 +197,8 @@ func (c *Conn) Close() error {
 }
 
 // Send sends msg and waits for the reply, which is read into reply. It
-// returns the status the server replied with.
+// returns the status the server replied with. A reply longer than reply is
+// cut to fit.
 func (c *Conn) Send(msg, reply []byte) (int64, error) {
 	status, err := syscall.MsgSend(c.coid, msg, reply)
 	if err != nil {
@@ -160,16 +207,20 @@ func (c *Conn) Send(msg, reply []byte) (int64, error) {
 	return status, nil
 }
 
-// SendTimeout is Send, failing with ETIMEDOUT if the server has not
-// replied within d.
+// SendTimeout is Send, failing with ETIMEDOUT if the request has not been
+// answered within d. The bound always holds while the server has not yet
+// received the request. Once it has, QNX lets the server decide: a Go
+// Server answers ETIMEDOUT for it while it is receiving, but a server that
+// has stopped, or one that ignores the kernel's notice, keeps the client
+// waiting until it replies. A request that timed out may still have been
+// carried out.
 func (c *Conn) SendTimeout(msg, reply []byte, d time.Duration) (int64, error) {
-	// The kernel timeout applies to the next blocking call on this thread.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	ev := syscall.Sigevent{Notify: syscall.SIGEV_UNBLOCK}
-	ns := uint64(d)
-	if err := syscall.TimerTimeout(syscall.CLOCK_MONOTONIC, syscall.NTO_TIMEOUT_SEND|syscall.NTO_TIMEOUT_REPLY, &ev, &ns, nil); err != nil {
+	if d <= 0 {
+		return 0, fmt.Errorf("msg: send to %s: %w", c.name, syscall.ETIMEDOUT)
+	}
+	status, err := syscall.MsgSendTimeout(c.coid, msg, reply, syscall.NTO_TIMEOUT_SEND|syscall.NTO_TIMEOUT_REPLY, uint64(d))
+	if err != nil {
 		return 0, fmt.Errorf("msg: send to %s: %w", c.name, err)
 	}
-	return c.Send(msg, reply)
+	return status, nil
 }
