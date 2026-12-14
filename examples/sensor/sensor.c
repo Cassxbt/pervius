@@ -69,12 +69,17 @@ int main(void) {
 			break;
 		case SENSOR_READ:
 			r.seq++;
-			r.value_mc += (r.setpoint_mc - r.value_mc) / 8 + (int32_t)(rand() % 201) - 100;
+			/* Wider arithmetic: the difference of two int32s can overflow. */
+			r.value_mc += (int32_t)(((int64_t)r.setpoint_mc - r.value_mc) / 8) + (int32_t)(rand() % 201) - 100;
 			MsgReply(rcvid, EOK, &r, sizeof r);
 			break;
 		case SENSOR_SET:
 			if (info.srcmsglen < (ssize_t)sizeof msg.set) {
 				MsgError(rcvid, EINVAL);
+				break;
+			}
+			if (msg.set.setpoint_mc < SENSOR_SETPOINT_MIN || msg.set.setpoint_mc > SENSOR_SETPOINT_MAX) {
+				MsgError(rcvid, ERANGE);
 				break;
 			}
 			r.setpoint_mc = msg.set.setpoint_mc;

@@ -8,7 +8,11 @@
 #define SENSOR_NAME "pervius-sensor"
 
 #define SENSOR_READ 0x200 /* struct sensor_hdr; reply struct sensor_reading */
-#define SENSOR_SET  0x201 /* struct sensor_set; reply status 0 */
+#define SENSOR_SET  0x201 /* struct sensor_set; reply status 0, or ERANGE */
+
+/* The setpoints the service accepts, in thousandths of a degree Celsius. */
+#define SENSOR_SETPOINT_MIN (-100000)
+#define SENSOR_SETPOINT_MAX 200000
 
 struct sensor_hdr {
 	uint16_t type;
