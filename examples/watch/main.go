@@ -42,6 +42,7 @@ func main() {
 	var (
 		mu       sync.Mutex
 		received int
+		bad      int
 		missing  int
 		repeated int
 		pids     []int32
@@ -53,13 +54,15 @@ func main() {
 		fmt.Println("watch:", t.Error())
 		os.Exit(1)
 	}
-	client.Subscribe("pervius/sensor", 1, func(_ mqtt.Client, m mqtt.Message) {
+	sub := client.Subscribe("pervius/sensor", 1, func(_ mqtt.Client, m mqtt.Message) {
 		var r reading
-		if json.Unmarshal(m.Payload(), &r) != nil {
-			return
-		}
+		err := json.Unmarshal(m.Payload(), &r)
 		mu.Lock()
 		defer mu.Unlock()
+		if err != nil {
+			bad++
+			return
+		}
 		received++
 		switch {
 		case len(pids) == 0 || r.Pid != last.Pid:
@@ -70,9 +73,18 @@ func main() {
 			missing += int(r.Seq - last.Seq - 1)
 		}
 		last = r
-	}).Wait()
-	if *set != 0 {
-		client.Publish("pervius/sensor/setpoint", 1, false, strconv.Itoa(*set)).Wait()
+	})
+	if sub.Wait(); sub.Error() != nil {
+		fmt.Println("watch: subscribe:", sub.Error())
+		os.Exit(1)
+	}
+	setGiven := false
+	flag.Visit(func(f *flag.Flag) { setGiven = setGiven || f.Name == "set" })
+	if setGiven {
+		if t := client.Publish("pervius/sensor/setpoint", 1, false, strconv.Itoa(*set)); t.Wait() && t.Error() != nil {
+			fmt.Println("watch: publish setpoint:", t.Error())
+			os.Exit(1)
+		}
 	}
 	time.Sleep(*dur)
 	client.Disconnect(250)
@@ -80,4 +92,8 @@ func main() {
 	defer mu.Unlock()
 	fmt.Printf("watch: %d readings, service pids %v, missing %d, repeated %d; last value %.2f C, setpoint %.2f C; bridge %+v\n",
 		received, pids, missing, repeated, float64(last.ValueMC)/1000, float64(last.SetpointMC)/1000, last.Bridge)
+	if bad > 0 {
+		fmt.Printf("watch: %d malformed readings\n", bad)
+		os.Exit(1)
+	}
 }

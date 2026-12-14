@@ -28,6 +28,10 @@ const (
 	sensorRead = 0x200
 	sensorSet  = 0x201
 	timeout    = 500 * time.Millisecond
+
+	// The setpoints the service accepts, as in examples/sensor/sensor.h.
+	setpointMin = -100000
+	setpointMax = 200000
 )
 
 // reading is struct sensor_reading in examples/sensor/sensor.h.
@@ -46,6 +50,9 @@ type counts struct {
 	Restarts   int `json:"service_restarts"`
 	Gaps       int `json:"gaps"`
 	Duplicates int `json:"duplicates"`
+	// Readings Paho could not hand to the broker; the bridge does not keep
+	// them for later.
+	PublishFailures int `json:"publish_failures"`
 }
 
 func main() {
@@ -55,21 +62,41 @@ func main() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 	log.Printf("bridge: pid %d", os.Getpid())
 
-	setpoints := make(chan int32, 8)
+	// A setpoint is desired state, not a command queue: only the latest one
+	// waits, so the MQTT callback never blocks while the service is away.
+	setpoints := make(chan int32, 1)
+	latest := func(v int32) {
+		for {
+			select {
+			case setpoints <- v:
+				return
+			default:
+				select {
+				case <-setpoints:
+				default:
+				}
+			}
+		}
+	}
 	opts := mqtt.NewClientOptions().AddBroker(*broker).
 		SetClientID("pervius-bridge-" + strconv.Itoa(os.Getpid())).
 		SetAutoReconnect(true).SetConnectRetry(true).
 		SetMaxReconnectInterval(2 * time.Second).
 		SetOnConnectHandler(func(c mqtt.Client) {
 			log.Printf("bridge: connected to %s", *broker)
-			c.Subscribe("pervius/sensor/setpoint", 1, func(_ mqtt.Client, m mqtt.Message) {
+			t := c.Subscribe("pervius/sensor/setpoint", 1, func(_ mqtt.Client, m mqtt.Message) {
 				v, err := strconv.ParseInt(string(m.Payload()), 10, 32)
-				if err != nil {
+				if err != nil || v < setpointMin || v > setpointMax {
 					log.Printf("bridge: bad setpoint %q", m.Payload())
 					return
 				}
-				setpoints <- int32(v)
+				latest(int32(v))
 			})
+			go func() {
+				if t.Wait(); t.Error() != nil {
+					log.Printf("bridge: subscribe: %v", t.Error())
+				}
+			}()
 		}).
 		SetConnectionLostHandler(func(_ mqtt.Client, err error) {
 			log.Printf("bridge: lost %s: %v", *broker, err)
@@ -122,6 +149,8 @@ func main() {
 				var err error
 				if conn, err = msg.Dial(service); err != nil {
 					c.Failures++
+					now := c
+					snapshot.Store(&now)
 					if err.Error() != dialErr {
 						dialErr = err.Error()
 						log.Printf("bridge: %v", err)
@@ -177,7 +206,9 @@ func main() {
 				reading
 				Bridge counts `json:"bridge"`
 			}{r, c})
-			client.Publish("pervius/sensor", 1, false, payload)
+			if t := client.Publish("pervius/sensor", 1, false, payload); t.WaitTimeout(timeout) && t.Error() != nil {
+				c.PublishFailures++
+			}
 		}
 	}
 }
