@@ -58,25 +58,43 @@ func Listen(name string) (*Server, error) {
 }
 
 // Close removes the name. Receive calls in progress return ErrClosed.
-// Requests received and not yet answered can still be answered; the
-// clients of any left unanswered when the name is removed get an error.
+// Requests received and not yet answered can no longer be answered: their
+// clients' sends fail.
 func (s *Server) Close() error {
 	if s.closed.Swap(true) {
 		return ErrClosed
 	}
-	// Wake a goroutine blocked in MsgReceive, then wait for it to leave, so
-	// none is in or entering MsgReceive when the channel id is freed for
-	// another server to reuse.
-	if coid, err := syscall.ConnectAttach(syscall.ND_LOCAL_NODE, 0, s.chid, syscall.NTO_SIDE_CHANNEL, 0); err == nil {
-		syscall.MsgSendPulse(coid, -1, pulseClose, 0)
-		syscall.ConnectDetach(coid)
+	// Wake a goroutine blocked in MsgReceive and wait for it to leave, so
+	// that none is about to enter MsgReceive when the channel id is freed
+	// for another server to reuse. If it cannot be woken (the pulse needs a
+	// connection, which a full connection table or a security policy can
+	// refuse), it is blocked in the kernel, and removing the channel wakes
+	// it with an error.
+	for i := 0; i < 100; i++ {
+		if s.recv.TryLock() {
+			defer s.recv.Unlock()
+			break
+		}
+		if i%10 == 0 {
+			s.wake()
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	s.recv.Lock()
-	defer s.recv.Unlock()
 	if err := syscall.NameDetach(s.attach); err != nil {
 		return fmt.Errorf("msg: close %s: %w", s.name, err)
 	}
 	return nil
+}
+
+// wake sends the server's channel a pulse, so a goroutine in MsgReceive
+// returns and sees that the server is closed.
+func (s *Server) wake() {
+	coid, err := syscall.ConnectAttach(syscall.ND_LOCAL_NODE, 0, s.chid, syscall.NTO_SIDE_CHANNEL, 0)
+	if err != nil {
+		return
+	}
+	syscall.MsgSendPulse(coid, -1, pulseClose, 0)
+	syscall.ConnectDetach(coid)
 }
 
 // A Request is a message waiting for its reply. The sender stays blocked
@@ -93,9 +111,9 @@ type Request struct {
 // with EINVAL.
 //
 // The channel asks the kernel to tell the server when a waiting client
-// gives up, because its send timed out or a signal it handles arrived.
-// Receive then releases that client with the kernel's reason (ETIMEDOUT or
-// EINTR), and a later Reply to its request fails. Requests are only
+// gives up: its send timed out, or, for a client written in C, a signal it
+// handles arrived. Receive then releases that client with the kernel's
+// reason (ETIMEDOUT or EINTR), and a later Reply to its request fails. Requests are only
 // released this way while some goroutine is in Receive.
 func (s *Server) Receive(buf []byte) (*Request, error) {
 	// A pulse is larger than a short message; receive into room for one.
@@ -202,10 +220,11 @@ func (r *Request) Reply(status int64, data []byte) error {
 	return nil
 }
 
-// Error unblocks the sender, whose Send returns errno, which must not be 0.
+// Error unblocks the sender, whose Send returns errno. It must be a
+// positive errno; use Reply for success.
 func (r *Request) Error(errno syscall.Errno) error {
-	if errno == 0 {
-		return fmt.Errorf("msg: reply: Error needs an errno; use Reply for success")
+	if errno == 0 || errno > math.MaxInt32 {
+		return fmt.Errorf("msg: reply: invalid errno %d", uintptr(errno))
 	}
 	if !r.srv.claim(r.rcvid) {
 		return errAnswered
@@ -294,12 +313,11 @@ func (s *conn) release() {
 
 // Send sends msg and waits for the reply, which is read into reply. It
 // returns the status the server replied with. A reply longer than reply is
-// cut to fit. A signal the program handles (with os/signal), delivered to
-// the thread that is sending, ends the send early with EINTR. Send never
-// sends a message twice.
+// cut to fit. Signals do not interrupt it: they are held off on the sending
+// thread until it returns. Send never sends a message twice.
 func (c *Conn) Send(msg, reply []byte) (int64, error) {
-	// Sent like SendTimeout, with no practical limit, so that the runtime's
-	// own signals are held off and cannot fail it.
+	// Sent like SendTimeout, with no practical limit, so that signals are
+	// held off and cannot fail it.
 	return c.send(msg, reply, math.MaxInt64)
 }
 

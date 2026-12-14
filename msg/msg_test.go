@@ -236,9 +236,7 @@ func TestServerCloseRace(t *testing.T) {
 
 // A client whose timeout fires while the server holds its request is
 // released with ETIMEDOUT, the reason the kernel gives; a later Reply fails
-// and reaches no one. (A handled signal is passed on the same way, as EINTR,
-// but QNX gives a process's signal to any thread that accepts it, and the
-// one blocked in MsgSend is rarely chosen, so it is not tested here.)
+// and reaches no one.
 func TestUnblock(t *testing.T) {
 	held := make(chan *Request, 4)
 	s := serve(t, func(req *Request) { held <- req })
@@ -428,5 +426,80 @@ func TestOversizeRefused(t *testing.T) {
 	}
 	if status, err := c.SendTimeout(message(64), nil, time.Second); err != nil || status != 0 || <-got != 64 {
 		t.Fatalf("a 64-byte message: %d, %v", status, err)
+	}
+}
+
+// Signals the runtime handles for the program (here SIGWINCH and SIGCHLD,
+// with no os/signal registration) do not fail a send, before or after the
+// server has received it.
+func TestSignalsDoNotInterrupt(t *testing.T) {
+	s := serve(t, func(req *Request) {
+		if len(req.Msg) > 4 {
+			time.Sleep(300 * time.Millisecond)
+		}
+		req.Reply(1, nil)
+	})
+	stop := make(chan bool)
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				syscall.Kill(os.Getpid(), syscall.SIGWINCH)
+				syscall.Kill(os.Getpid(), syscall.SIGCHLD)
+				time.Sleep(50 * time.Microsecond)
+			}
+		}
+	}()
+	var failed atomic.Int32
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			c, err := Dial(s.name)
+			if err != nil {
+				failed.Add(1)
+				return
+			}
+			defer c.Close()
+			for i := 0; i < 300; i++ {
+				n := 4
+				if g == 0 && i%30 == 0 {
+					n = 8 // held by the server while the signals arrive
+				}
+				if _, err := c.Send(message(n), nil); err != nil {
+					t.Logf("send: %v", err)
+					failed.Add(1)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if n := failed.Load(); n != 0 {
+		t.Fatalf("%d sends failed during the signals", n)
+	}
+}
+
+// Error accepts only positive errnos that fit the client's int.
+func TestErrorRange(t *testing.T) {
+	var results [3]error
+	s := serve(t, func(req *Request) {
+		results[0] = req.Error(syscall.Errno(^uintptr(0)))
+		results[1] = req.Error(syscall.Errno(1<<32 + 5))
+		results[2] = req.Error(syscall.EIO)
+	})
+	c, err := Dial(s.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.SendTimeout(message(4), nil, time.Second); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("client: %v", err)
+	}
+	if results[0] == nil || results[1] == nil || results[2] != nil {
+		t.Fatalf("Error(^0) %v, Error(1<<32+5) %v, Error(EIO) %v", results[0], results[1], results[2])
 	}
 }
