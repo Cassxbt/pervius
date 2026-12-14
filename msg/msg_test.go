@@ -389,3 +389,44 @@ func TestNonPositiveTimeout(t *testing.T) {
 		t.Fatalf("%d requests sent", n)
 	}
 }
+
+// A message longer than the server's buffer is refused, not cut short,
+// whether or not the kernel reports the sender's length.
+func TestOversizeRefused(t *testing.T) {
+	name := uniqueName()
+	srv, err := Listen(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	got := make(chan int, 1)
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			req, err := srv.Receive(buf)
+			if err != nil {
+				return
+			}
+			got <- len(req.Msg)
+			req.Reply(0, nil)
+		}
+	}()
+	c, err := Dial(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for _, n := range []int{65, 100, 4096} {
+		if _, err := c.SendTimeout(message(n), nil, time.Second); !errors.Is(err, syscall.EMSGSIZE) {
+			select {
+			case m := <-got:
+				t.Fatalf("a %d-byte message to a 64-byte buffer was delivered as %d bytes: %v", n, m, err)
+			default:
+				t.Fatalf("a %d-byte message to a 64-byte buffer: %v", n, err)
+			}
+		}
+	}
+	if status, err := c.SendTimeout(message(64), nil, time.Second); err != nil || status != 0 || <-got != 64 {
+		t.Fatalf("a 64-byte message: %d, %v", status, err)
+	}
+}
