@@ -1,0 +1,33 @@
+# The starting policy for vm/make-image.sh --secpol=open: only the types the
+# image's start-up and the demo use. In open mode nothing is denied, and
+# secpolgenerate records in /dev/secpolgenerate/policy every rule the
+# system needed while it ran.
+# Types the mkqnximage start-up scripts use.
+type default;
+type devb_t;
+type iohid_t;
+type qfimd_t;
+type random_t;
+type slm_t;
+type tabrmshare_t;
+type tabrm_t;
+type devc_pty_t;
+type devc_t;
+type dhcpcd_t;
+type dumper_t;
+type fsevmgr_t;
+type gdbserver_t;
+type io_sock_t;
+type mqueue_t;
+type pci_server_t;
+type pipe_t;
+type qconn_t;
+type slogger_t;
+type sshd_t;
+type console_t;
+
+# The demo: the sensor service, the bridge allowed to reach it, and a
+# client that is not.
+type sensor_t;
+type bridge_t;
+type intruder_t;
