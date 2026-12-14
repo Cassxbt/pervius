@@ -1,4 +1,4 @@
-From 501aa572a8ede04766fd108b3b34da3213377dd0 Mon Sep 17 00:00:00 2001
+From eec63eec8ee8a80d2c80b7a4390cd9a3d2b5b65d Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 07:16:01 -0500
 Subject: [PATCH 27/27] syscall: add qnx MsgInfo
@@ -15,7 +15,7 @@ not prove: any client can send a pulse with that code.
  5 files changed, 19 insertions(+)
 
 diff --git a/src/syscall/syscall_qnx.go b/src/syscall/syscall_qnx.go
-index 201e741..6fdf1ee 100644
+index 13d92e1..0863588 100644
 --- a/src/syscall/syscall_qnx.go
 +++ b/src/syscall/syscall_qnx.go
 @@ -760,6 +760,7 @@ func sendfile(outfd int, infd int, offset *int64, count int) (written int, err e

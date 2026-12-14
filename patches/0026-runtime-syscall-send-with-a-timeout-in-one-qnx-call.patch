@@ -1,4 +1,4 @@
-From 60ebc341ffd71dfeb003fcc559d99fca2d99ce77 Mon Sep 17 00:00:00 2001
+From 1f68a88b3e944d32ca0f48db68861303b6390506 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 05:17:54 -0500
 Subject: [PATCH 26/27] runtime, syscall: send with a timeout in one qnx call
@@ -7,34 +7,32 @@ TimerTimeout applies to the thread's next kernel call. Called apart from
 MsgSend, the runtime's own calls in between (rescheduling, signal masks,
 allocation) consumed it about once in a hundred sends, leaving the send
 unbounded. MsgSendTimeout arms and sends in one trip to the system stack,
-with the runtime's preemption and profiling signals blocked so they cannot
-fail the send with EINTR or consume the timeout.
+with signals blocked on the thread, so that no signal the runtime handles
+can fail the send with EINTR or consume the timeout.
 ---
- src/runtime/sys_qnx.go      | 31 +++++++++++++++++++++
+ src/runtime/sys_qnx.go      | 29 ++++++++++++++++++++
  src/runtime/sys_qnx_arm64.s | 54 +++++++++++++++++++++++++++++++++++++
- src/syscall/syscall_qnx.go  | 34 +++++++++++++++++++++++
- 3 files changed, 119 insertions(+)
+ src/syscall/syscall_qnx.go  | 33 +++++++++++++++++++++++
+ 3 files changed, 116 insertions(+)
 
 diff --git a/src/runtime/sys_qnx.go b/src/runtime/sys_qnx.go
-index 4152c28..4e7d4c3 100644
+index 4152c28..2996b0f 100644
 --- a/src/runtime/sys_qnx.go
 +++ b/src/runtime/sys_qnx.go
-@@ -211,6 +211,35 @@ func write1(fd uintptr, p unsafe.Pointer, n int32) int32 {
+@@ -211,6 +211,33 @@ func write1(fd uintptr, p unsafe.Pointer, n int32) int32 {
  }
  func write_trampoline()
  
-+// sigsetSend holds the signals the runtime itself sends to threads: the
-+// scheduler's preemption signal and the CPU profiler's.
-+var sigsetSend sigset = 1<<(sigPreempt-1) | 1<<(_SIGPROF-1)
-+
 +// syscall_msgSendTimeout arms a kernel timeout and sends, in one call on
 +// the system stack. Armed by a separate call, the timeout would be consumed
 +// by any kernel call the runtime made before the send, such as a lock or
 +// signal mask change while rescheduling, and the send would not be bounded.
-+// The runtime's own signals are blocked meanwhile: arriving before the
-+// server received the message, they would fail the send with EINTR, and
-+// arriving between the two calls, they would consume the timeout. Signals
-+// the program handles itself are not blocked.
++// Signals are blocked on the thread meanwhile. The runtime handles every
++// signal, so any of them (its own preemption and profiling signals, SIGCHLD
++// from a child, SIGWINCH) would otherwise fail the send with EINTR before
++// the server received it, or consume the timeout between the two calls. A
++// signal sent to the process is taken by another thread, and one sent to
++// this thread waits until the send returns.
 +//
 +//go:linkname syscall_msgSendTimeout syscall.msgSendTimeout
 +//go:nosplit
@@ -44,7 +42,7 @@ index 4152c28..4e7d4c3 100644
 +		flags, notify, ntime, coid, smsg, sbytes, rmsg, rbytes uintptr
 +		block, old                                             unsafe.Pointer
 +		r1, err                                                uintptr
-+	}{flags, notify, ntime, coid, smsg, sbytes, rmsg, rbytes, unsafe.Pointer(&sigsetSend), noescape(unsafe.Pointer(&old)), 0, 0}
++	}{flags, notify, ntime, coid, smsg, sbytes, rmsg, rbytes, unsafe.Pointer(&sigset_all), noescape(unsafe.Pointer(&old)), 0, 0}
 +	entersyscall()
 +	libcCall(unsafe.Pointer(abi.FuncPCABI0(msgsendtimeout_trampoline)), unsafe.Pointer(&args))
 +	exitsyscall()
@@ -55,7 +53,7 @@ index 4152c28..4e7d4c3 100644
  func pipe2(flags int32) (r, w int32, errno int32) {
  	var p [2]int32
  	args := struct {
-@@ -566,6 +595,8 @@ func exitThread(wait *atomic.Uint32) {
+@@ -566,6 +593,8 @@ func exitThread(wait *atomic.Uint32) {
  //go:cgo_import_dynamic libc_read read "libc.so.6"
  //go:cgo_import_dynamic libc_write write "libc.so.6"
  //go:cgo_import_dynamic libc_pipe2 pipe2 "libc.so.6"
@@ -130,7 +128,7 @@ index 4ac00f2..aafe3e7 100644
  	MOVD	8(R0), R1		// arg 2 - new
  	MOVD	16(R0), R2		// arg 3 - old
 diff --git a/src/syscall/syscall_qnx.go b/src/syscall/syscall_qnx.go
-index 6f99ca6..201e741 100644
+index 6f99ca6..13d92e1 100644
 --- a/src/syscall/syscall_qnx.go
 +++ b/src/syscall/syscall_qnx.go
 @@ -59,6 +59,7 @@ func rawSyscall6(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err Errno)
@@ -141,7 +139,7 @@ index 6f99ca6..201e741 100644
  
  func syscall9(fn, a1, a2, a3, a4, a5, a6, a7, a8, a9 uintptr) (r1, r2 uintptr, err Errno) {
  	return syscall10(fn, a1, a2, a3, a4, a5, a6, a7, a8, a9, 0)
-@@ -765,6 +766,39 @@ func sendfile(outfd int, infd int, offset *int64, count int) (written int, err e
+@@ -765,6 +766,38 @@ func sendfile(outfd int, infd int, offset *int64, count int) (written int, err e
  //sys	NameClose(coid int) (err error) = SYS_name_close
  //sys	nameDetach(attach uintptr, flags uint32) (err error) = SYS_name_detach
  
@@ -150,9 +148,8 @@ index 6f99ca6..201e741 100644
 +// NTO_TIMEOUT_REPLY). It fails with ETIMEDOUT when the timeout expires. The
 +// timeout is armed in the same call as the send: TimerTimeout called on its
 +// own applies to the thread's next kernel call, which in a Go program may
-+// not be the send. The runtime's own signals are held off meanwhile, so they
-+// cannot interrupt the send. A signal the program handles can: before the
-+// server receives the message it fails the send with EINTR.
++// not be the send. Signals are held off on the sending thread meanwhile, so
++// the send never fails with EINTR; a timeout is the way to bound it.
 +//
 +// Once the server has received the message, the timeout releases the
 +// client only if the server's channel lacks NTO_CHF_UNBLOCK. With it, as on
