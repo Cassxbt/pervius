@@ -1,0 +1,494 @@
+From 09c527443e4a056300aba66e6f815032ffa3b9b1 Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 04:04:44 -0500
+Subject: [PATCH] syscall: add qnx native message passing
+
+Channels, connections, MsgSend, MsgReceive, MsgReply, MsgError,
+pulses, TimerTimeout and the name_attach family, from libc like every
+other call. mksyscall keeps the case of mixed-case qnx names.
+---
+ src/syscall/mksyscall.pl          |   3 +-
+ src/syscall/syscall_qnx.go        |  44 ++++++
+ src/syscall/types_qnx.go          |  44 ++++++
+ src/syscall/zsyscall_qnx_arm64.go | 216 ++++++++++++++++++++++++++++++
+ src/syscall/zsyscall_qnx_arm64.s  |  28 ++++
+ src/syscall/ztypes_qnx_arm64.go   |  64 +++++++++
+ 6 files changed, 398 insertions(+), 1 deletion(-)
+
+diff --git a/src/syscall/mksyscall.pl b/src/syscall/mksyscall.pl
+index e7d3799..e42766b 100755
+--- a/src/syscall/mksyscall.pl
++++ b/src/syscall/mksyscall.pl
+@@ -298,7 +298,8 @@ while(<>) {
+ 	if($libc) {
+ 		if($funcname eq "") {
+ 			$sysname = substr $sysname, 4;
+-			$sysname =~ y/A-Z/a-z/;
++			# QNX's kernel calls have mixed-case names, such as MsgSend.
++			$sysname =~ y/A-Z/a-z/ unless $qnx && $sysname =~ /[a-z]/;
+ 			$funcname = "libc_$sysname";
+ 		}
+ 		$sysname = "abi.FuncPCABI0(${funcname}_trampoline)";
+diff --git a/src/syscall/syscall_qnx.go b/src/syscall/syscall_qnx.go
+index c4449d1..6f99ca6 100644
+--- a/src/syscall/syscall_qnx.go
++++ b/src/syscall/syscall_qnx.go
+@@ -745,3 +745,47 @@ func sendfile(outfd int, infd int, offset *int64, count int) (written int, err e
+ //sys	unlinkat(fd int, path string, flags int) (err error)
+ //sys	openat(fd int, path string, flags int, perm uint32) (fdret int, err error)
+ //sysnb	Uname(buf *Utsname) (err error)
++
++// Native message passing: channels, connections, and the send, receive and
++// reply calls QNX services are built on (sys/neutrino.h, sys/dispatch.h).
++// MsgReceive and MsgSend block in the kernel; like any blocking call they
++// hold one thread, not the scheduler.
++
++//sys	ChannelCreate(flags int) (chid int, err error) = SYS_ChannelCreate
++//sys	ChannelDestroy(chid int) (err error) = SYS_ChannelDestroy
++//sys	ConnectAttach(nd uint32, pid int, chid int, index uint32, flags int) (coid int, err error) = SYS_ConnectAttach
++//sys	ConnectDetach(coid int) (err error) = SYS_ConnectDetach
++//sys	MsgSend(coid int, smsg []byte, rmsg []byte) (status int64, err error) = SYS_MsgSend
++//sys	MsgReceive(chid int, msg []byte, info *MsgInfo) (rcvid int64, err error) = SYS_MsgReceive
++//sys	MsgReply(rcvid int64, status int64, msg []byte) (err error) = SYS_MsgReply
++//sys	MsgError(rcvid int64, errno int) (err error) = SYS_MsgError
++//sys	MsgSendPulse(coid int, priority int, code int, value int64) (err error) = SYS_MsgSendPulse
++//sys	TimerTimeout(clockid int, flags uint32, notify *Sigevent, ntime *uint64, otime *uint64) (err error) = SYS_TimerTimeout
++//sys	NameOpen(name string, flags int) (coid int, err error) = SYS_name_open
++//sys	NameClose(coid int) (err error) = SYS_name_close
++//sys	nameDetach(attach uintptr, flags uint32) (err error) = SYS_name_detach
++
++// NameAttach registers name in the path name space (/dev/name/local, or
++// /dev/name/global with NAME_FLAG_ATTACH_GLOBAL) and creates a channel for
++// it. Clients reach it with NameOpen. It returns the attachment, for
++// NameDetach, and the channel to receive on.
++func NameAttach(name string, flags uint32) (attach uintptr, chid int, err error) {
++	p, err := BytePtrFromString(name)
++	if err != nil {
++		return 0, -1, err
++	}
++	r0, _, e1 := syscallPtr(abi.FuncPCABI0(libc_name_attach_trampoline), 0, uintptr(unsafe.Pointer(p)), uintptr(flags))
++	if r0 == 0 {
++		return 0, -1, errnoErr(e1)
++	}
++	return r0, int(*(*int32)(unsafe.Pointer(r0 + offsetofNameAttachChid))), nil
++}
++
++func libc_name_attach_trampoline()
++
++//go:cgo_import_dynamic libc_name_attach name_attach "libc.so.6"
++
++// NameDetach removes a name NameAttach registered and destroys its channel.
++func NameDetach(attach uintptr) error {
++	return nameDetach(attach, 0)
++}
+diff --git a/src/syscall/types_qnx.go b/src/syscall/types_qnx.go
+index 26002ae..b9782b6 100644
+--- a/src/syscall/types_qnx.go
++++ b/src/syscall/types_qnx.go
+@@ -15,6 +15,7 @@ package syscall
+ 
+ /*
+ #include <dirent.h>
++#include <stddef.h>
+ #include <fcntl.h>
+ #include <limits.h>
+ #include <signal.h>
+@@ -37,9 +38,15 @@ package syscall
+ #include <netinet/in.h>
+ #include <netinet/icmp6.h>
+ #include <netinet/tcp.h>
++#include <sys/dispatch.h>
++#include <sys/neutrino.h>
++#include <sys/netmgr.h>
++#include <sys/siginfo.h>
++#include <time.h>
+ 
+ enum {
+ 	sizeofPtr = sizeof(void*),
++	offsetofNameAttachChid = offsetof(name_attach_t, chid),
+ };
+ 
+ union sockaddr_all {
+@@ -175,3 +182,40 @@ type Utsname C.struct_utsname
+ // Terminal handling
+ 
+ type Termios C.struct_termios
++
++// Native message passing
++
++type MsgInfo C.struct__msg_info64
++
++type Pulse C.struct__pulse
++
++type Sigevent C.struct_sigevent
++
++const (
++	SizeofMsgInfo  = C.sizeof_struct__msg_info64
++	SizeofPulse    = C.sizeof_struct__pulse
++	SizeofSigevent = C.sizeof_struct_sigevent
++
++	offsetofNameAttachChid = C.offsetofNameAttachChid
++)
++
++const (
++	CLOCK_MONOTONIC         = C.CLOCK_MONOTONIC
++	ND_LOCAL_NODE           = C.ND_LOCAL_NODE
++	NAME_FLAG_ATTACH_GLOBAL = C.NAME_FLAG_ATTACH_GLOBAL
++	SIGEV_UNBLOCK           = C.SIGEV_UNBLOCK
++	NTO_CHF_COID_DISCONNECT = C._NTO_CHF_COID_DISCONNECT
++	NTO_CHF_DISCONNECT      = C._NTO_CHF_DISCONNECT
++	NTO_CHF_PRIVATE         = C._NTO_CHF_PRIVATE
++	NTO_CHF_UNBLOCK         = C._NTO_CHF_UNBLOCK
++	NTO_COF_CLOEXEC         = C._NTO_COF_CLOEXEC
++	NTO_SIDE_CHANNEL        = C._NTO_SIDE_CHANNEL
++	NTO_TIMEOUT_RECEIVE     = C._NTO_TIMEOUT_RECEIVE
++	NTO_TIMEOUT_REPLY       = C._NTO_TIMEOUT_REPLY
++	NTO_TIMEOUT_SEND        = C._NTO_TIMEOUT_SEND
++	PULSE_CODE_COIDDEATH    = C._PULSE_CODE_COIDDEATH
++	PULSE_CODE_DISCONNECT   = C._PULSE_CODE_DISCONNECT
++	PULSE_CODE_MAXAVAIL     = C._PULSE_CODE_MAXAVAIL
++	PULSE_CODE_MINAVAIL     = C._PULSE_CODE_MINAVAIL
++	PULSE_CODE_UNBLOCK      = C._PULSE_CODE_UNBLOCK
++)
+diff --git a/src/syscall/zsyscall_qnx_arm64.go b/src/syscall/zsyscall_qnx_arm64.go
+index 1808071..a9f2d5d 100644
+--- a/src/syscall/zsyscall_qnx_arm64.go
++++ b/src/syscall/zsyscall_qnx_arm64.go
+@@ -1698,3 +1698,219 @@ func Uname(buf *Utsname) (err error) {
+ func libc_uname_trampoline()
+ 
+ //go:cgo_import_dynamic libc_uname uname "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func ChannelCreate(flags int) (chid int, err error) {
++	r0, _, e1 := syscall(abi.FuncPCABI0(libc_ChannelCreate_trampoline), uintptr(flags), 0, 0)
++	chid = int(r0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_ChannelCreate_trampoline()
++
++//go:cgo_import_dynamic libc_ChannelCreate ChannelCreate "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func ChannelDestroy(chid int) (err error) {
++	_, _, e1 := syscall(abi.FuncPCABI0(libc_ChannelDestroy_trampoline), uintptr(chid), 0, 0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_ChannelDestroy_trampoline()
++
++//go:cgo_import_dynamic libc_ChannelDestroy ChannelDestroy "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func ConnectAttach(nd uint32, pid int, chid int, index uint32, flags int) (coid int, err error) {
++	r0, _, e1 := syscall6(abi.FuncPCABI0(libc_ConnectAttach_trampoline), uintptr(nd), uintptr(pid), uintptr(chid), uintptr(index), uintptr(flags), 0)
++	coid = int(r0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_ConnectAttach_trampoline()
++
++//go:cgo_import_dynamic libc_ConnectAttach ConnectAttach "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func ConnectDetach(coid int) (err error) {
++	_, _, e1 := syscall(abi.FuncPCABI0(libc_ConnectDetach_trampoline), uintptr(coid), 0, 0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_ConnectDetach_trampoline()
++
++//go:cgo_import_dynamic libc_ConnectDetach ConnectDetach "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func MsgSend(coid int, smsg []byte, rmsg []byte) (status int64, err error) {
++	var _p0 unsafe.Pointer
++	if len(smsg) > 0 {
++		_p0 = unsafe.Pointer(&smsg[0])
++	} else {
++		_p0 = unsafe.Pointer(&_zero)
++	}
++	var _p1 unsafe.Pointer
++	if len(rmsg) > 0 {
++		_p1 = unsafe.Pointer(&rmsg[0])
++	} else {
++		_p1 = unsafe.Pointer(&_zero)
++	}
++	r0, _, e1 := syscall6X(abi.FuncPCABI0(libc_MsgSend_trampoline), uintptr(coid), uintptr(_p0), uintptr(len(smsg)), uintptr(_p1), uintptr(len(rmsg)), 0)
++	status = int64(r0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_MsgSend_trampoline()
++
++//go:cgo_import_dynamic libc_MsgSend MsgSend "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func MsgReceive(chid int, msg []byte, info *MsgInfo) (rcvid int64, err error) {
++	var _p0 unsafe.Pointer
++	if len(msg) > 0 {
++		_p0 = unsafe.Pointer(&msg[0])
++	} else {
++		_p0 = unsafe.Pointer(&_zero)
++	}
++	r0, _, e1 := syscall6X(abi.FuncPCABI0(libc_MsgReceive_trampoline), uintptr(chid), uintptr(_p0), uintptr(len(msg)), uintptr(unsafe.Pointer(info)), 0, 0)
++	rcvid = int64(r0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_MsgReceive_trampoline()
++
++//go:cgo_import_dynamic libc_MsgReceive MsgReceive "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func MsgReply(rcvid int64, status int64, msg []byte) (err error) {
++	var _p0 unsafe.Pointer
++	if len(msg) > 0 {
++		_p0 = unsafe.Pointer(&msg[0])
++	} else {
++		_p0 = unsafe.Pointer(&_zero)
++	}
++	_, _, e1 := syscall6(abi.FuncPCABI0(libc_MsgReply_trampoline), uintptr(rcvid), uintptr(status), uintptr(_p0), uintptr(len(msg)), 0, 0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_MsgReply_trampoline()
++
++//go:cgo_import_dynamic libc_MsgReply MsgReply "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func MsgError(rcvid int64, errno int) (err error) {
++	_, _, e1 := syscall(abi.FuncPCABI0(libc_MsgError_trampoline), uintptr(rcvid), uintptr(errno), 0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_MsgError_trampoline()
++
++//go:cgo_import_dynamic libc_MsgError MsgError "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func MsgSendPulse(coid int, priority int, code int, value int64) (err error) {
++	_, _, e1 := syscall6(abi.FuncPCABI0(libc_MsgSendPulse_trampoline), uintptr(coid), uintptr(priority), uintptr(code), uintptr(value), 0, 0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_MsgSendPulse_trampoline()
++
++//go:cgo_import_dynamic libc_MsgSendPulse MsgSendPulse "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func TimerTimeout(clockid int, flags uint32, notify *Sigevent, ntime *uint64, otime *uint64) (err error) {
++	_, _, e1 := syscall6(abi.FuncPCABI0(libc_TimerTimeout_trampoline), uintptr(clockid), uintptr(flags), uintptr(unsafe.Pointer(notify)), uintptr(unsafe.Pointer(ntime)), uintptr(unsafe.Pointer(otime)), 0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_TimerTimeout_trampoline()
++
++//go:cgo_import_dynamic libc_TimerTimeout TimerTimeout "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func NameOpen(name string, flags int) (coid int, err error) {
++	var _p0 *byte
++	_p0, err = BytePtrFromString(name)
++	if err != nil {
++		return
++	}
++	r0, _, e1 := syscall(abi.FuncPCABI0(libc_name_open_trampoline), uintptr(unsafe.Pointer(_p0)), uintptr(flags), 0)
++	coid = int(r0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_name_open_trampoline()
++
++//go:cgo_import_dynamic libc_name_open name_open "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func NameClose(coid int) (err error) {
++	_, _, e1 := syscall(abi.FuncPCABI0(libc_name_close_trampoline), uintptr(coid), 0, 0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_name_close_trampoline()
++
++//go:cgo_import_dynamic libc_name_close name_close "libc.so.6"
++
++// THIS FILE IS GENERATED BY THE COMMAND AT THE TOP; DO NOT EDIT
++
++func nameDetach(attach uintptr, flags uint32) (err error) {
++	_, _, e1 := syscall(abi.FuncPCABI0(libc_name_detach_trampoline), uintptr(attach), uintptr(flags), 0)
++	if e1 != 0 {
++		err = errnoErr(e1)
++	}
++	return
++}
++
++func libc_name_detach_trampoline()
++
++//go:cgo_import_dynamic libc_name_detach name_detach "libc.so.6"
+diff --git a/src/syscall/zsyscall_qnx_arm64.s b/src/syscall/zsyscall_qnx_arm64.s
+index 52fd364..6380d4d 100644
+--- a/src/syscall/zsyscall_qnx_arm64.s
++++ b/src/syscall/zsyscall_qnx_arm64.s
+@@ -9,6 +9,8 @@ TEXT ·libc_getcwd_trampoline(SB),NOSPLIT,$0-0
+ 	JMP	libc_getcwd(SB)
+ TEXT ·libc_exit_trampoline(SB),NOSPLIT,$0-0
+ 	JMP	libc_exit(SB)
++TEXT ·libc_name_attach_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_name_attach(SB)
+ TEXT ·libc_getgroups_trampoline(SB),NOSPLIT,$0-0
+ 	JMP	libc_getgroups(SB)
+ TEXT ·libc_setgroups_trampoline(SB),NOSPLIT,$0-0
+@@ -217,3 +219,29 @@ TEXT ·libc_openat_trampoline(SB),NOSPLIT,$0-0
+ 	JMP	libc_openat(SB)
+ TEXT ·libc_uname_trampoline(SB),NOSPLIT,$0-0
+ 	JMP	libc_uname(SB)
++TEXT ·libc_ChannelCreate_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_ChannelCreate(SB)
++TEXT ·libc_ChannelDestroy_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_ChannelDestroy(SB)
++TEXT ·libc_ConnectAttach_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_ConnectAttach(SB)
++TEXT ·libc_ConnectDetach_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_ConnectDetach(SB)
++TEXT ·libc_MsgSend_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_MsgSend(SB)
++TEXT ·libc_MsgReceive_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_MsgReceive(SB)
++TEXT ·libc_MsgReply_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_MsgReply(SB)
++TEXT ·libc_MsgError_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_MsgError(SB)
++TEXT ·libc_MsgSendPulse_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_MsgSendPulse(SB)
++TEXT ·libc_TimerTimeout_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_TimerTimeout(SB)
++TEXT ·libc_name_open_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_name_open(SB)
++TEXT ·libc_name_close_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_name_close(SB)
++TEXT ·libc_name_detach_trampoline(SB),NOSPLIT,$0-0
++	JMP	libc_name_detach(SB)
+diff --git a/src/syscall/ztypes_qnx_arm64.go b/src/syscall/ztypes_qnx_arm64.go
+index 7528dd0..e3dc440 100644
+--- a/src/syscall/ztypes_qnx_arm64.go
++++ b/src/syscall/ztypes_qnx_arm64.go
+@@ -255,3 +255,67 @@ type Termios struct {
+ 	Ispeed      uint32
+ 	Ospeed      uint32
+ }
++
++type MsgInfo struct {
++	Nd        uint32
++	Srcnd     uint32
++	Pid       int32
++	Tid       int32
++	Chid      int32
++	Scoid     int32
++	Coid      int32
++	Priority  int16
++	Flags     int16
++	Msglen    int64
++	Srcmsglen int64
++	Dstmsglen int64
++	Id        uint32
++	Reserved  uint32
++}
++
++type Pulse struct {
++	Type      uint16
++	Subtype   uint16
++	Code      int8
++	Zero      [3]uint8
++	Value     [8]byte
++	Scoid     int32
++	Pad_cgo_0 [4]byte
++}
++
++type Sigevent struct {
++	Notify       int32
++	Pad_cgo_0    [4]byte
++	X__sigev_un1 [8]byte
++	Value        [8]byte
++	X__sigev_un2 [8]byte
++}
++
++const (
++	SizeofMsgInfo  = 0x40
++	SizeofPulse    = 0x18
++	SizeofSigevent = 0x20
++
++	offsetofNameAttachChid = 0x8
++)
++
++const (
++	CLOCK_MONOTONIC         = 0x2
++	ND_LOCAL_NODE           = 0x0
++	NAME_FLAG_ATTACH_GLOBAL = 0x2
++	SIGEV_UNBLOCK           = 0x5
++	NTO_CHF_COID_DISCONNECT = 0x40
++	NTO_CHF_DISCONNECT      = 0x8
++	NTO_CHF_PRIVATE         = 0x1000
++	NTO_CHF_UNBLOCK         = 0x2
++	NTO_COF_CLOEXEC         = 0x1
++	NTO_SIDE_CHANNEL        = 0x40000000
++	NTO_TIMEOUT_RECEIVE     = 0x20
++	NTO_TIMEOUT_REPLY       = 0x40
++	NTO_TIMEOUT_SEND        = 0x10
++	PULSE_CODE_COIDDEATH    = -0x23
++	PULSE_CODE_DISCONNECT   = -0x21
++	PULSE_CODE_MAXAVAIL     = 0x7f
++	PULSE_CODE_MINAVAIL     = 0x0
++	PULSE_CODE_UNBLOCK      = -0x20
++)
+-- 
+2.50.1 (Apple Git-155)
+
