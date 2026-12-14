@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -34,6 +35,9 @@ type Server struct {
 	chid   int
 	closed atomic.Bool
 
+	// One goroutine receives at a time, so a request is recorded in pending
+	// before another can receive the notice that its client gave up.
+	recv    sync.Mutex
 	mu      sync.Mutex
 	pending map[int64]int32 // requests not yet answered: rcvid to the client's server connection
 }
@@ -81,6 +85,8 @@ func (s *Server) Receive(buf []byte) (*Request, error) {
 	if len(in) < syscall.SizeofPulse {
 		in = make([]byte, syscall.SizeofPulse)
 	}
+	s.recv.Lock()
+	defer s.recv.Unlock()
 	for {
 		if s.closed.Load() {
 			return nil, ErrClosed
@@ -200,11 +206,9 @@ func (c *Conn) Close() error {
 // returns the status the server replied with. A reply longer than reply is
 // cut to fit.
 func (c *Conn) Send(msg, reply []byte) (int64, error) {
-	status, err := syscall.MsgSend(c.coid, msg, reply)
-	if err != nil {
-		return 0, fmt.Errorf("msg: send to %s: %w", c.name, err)
-	}
-	return status, nil
+	// Sent like SendTimeout, with no practical limit, so that the
+	// scheduler's preemption signal is held off and cannot fail it.
+	return c.send(msg, reply, math.MaxInt64)
 }
 
 // SendTimeout is Send, failing with ETIMEDOUT if the request has not been
@@ -218,6 +222,10 @@ func (c *Conn) SendTimeout(msg, reply []byte, d time.Duration) (int64, error) {
 	if d <= 0 {
 		return 0, fmt.Errorf("msg: send to %s: %w", c.name, syscall.ETIMEDOUT)
 	}
+	return c.send(msg, reply, d)
+}
+
+func (c *Conn) send(msg, reply []byte, d time.Duration) (int64, error) {
 	status, err := syscall.MsgSendTimeout(c.coid, msg, reply, syscall.NTO_TIMEOUT_SEND|syscall.NTO_TIMEOUT_REPLY, uint64(d))
 	if err != nil {
 		return 0, fmt.Errorf("msg: send to %s: %w", c.name, err)
