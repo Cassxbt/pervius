@@ -10,13 +10,12 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 policy=()
-case "${1:-}" in
-"") ;;
---secpol=open) policy=(--secpol=open "--policy=$here/secpol/base.txt") ;;
---secpol=secure) policy=(--secpol=secure "--policy=$here/secpol/policy.txt") ;;
+case "$#:${1:-}" in
+0:) ;;
+1:--secpol=open) policy=(--secpol=open "--policy=$here/secpol/base.txt") ;;
+1:--secpol=secure) policy=(--secpol=secure "--policy=$here/secpol/policy.txt") ;;
 *) echo "usage: $0 [--secpol=open|secure]"; exit 2 ;;
 esac
-[ $# -le 1 ] || { echo "usage: $0 [--secpol=open|secure]"; exit 2; }
 img="$here/aarch64"
 for tool in docker qemu-system-aarch64 sshpass; do
 	command -v "$tool" >/dev/null || { echo "needs $tool"; exit 1; }

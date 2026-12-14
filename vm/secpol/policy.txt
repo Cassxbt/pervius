@@ -1,8 +1,23 @@
 # The policy for vm/make-image.sh --secpol=secure. It is base.txt plus the
 # rules secpolgenerate recorded while the image booted and examples/demo.sh
-# ran in open mode, with two changes: the login user may start programs as
-# intruder_t, and intruder_t may do what bridge_t may, except connect to the
-# sensor's channel.
+# ran in open mode, with three changes:
+#  - the login user may also start programs as intruder_t;
+#  - its gain_priv adds pathspace, which settypeid needs, and drops
+#    public_channel, which secpolcompile reports it does not need;
+#  - intruder_t may do what bridge_t may, except connect to the sensor's
+#    channel.
+#
+# What it decides: which types may open the sensor's channel. What it does
+# not, in this demo:
+#  - Letting the login user start programs as any of the demo's types is for
+#    the demo only. A system would assign them where it starts its services.
+#  - Every demo process runs as the login user, and processes of the same
+#    user can signal each other: intruder_t can kill the sensor.
+#  - The bridge, which may reach the sensor, acts for whoever publishes to
+#    the broker, and the demo's broker accepts anyone on the guest: a
+#    setpoint sent over MQTT by intruder_t reaches the sensor. Guarding that
+#    path is the broker's job (authentication and topic rules), with its
+#    clients run as different users.
 # Types the mkqnximage start-up scripts use.
 type default;
 type devb_t;
@@ -466,7 +481,7 @@ allow user_qnxuser_t self:ability {
     network/jailroot
 };
 allow user_qnxuser_t self:ability {
-    gain_priv:public_channel,channel_connect,pathspace
+    gain_priv:channel_connect,pathspace
 };
 
 # === Mount point permission rules ============

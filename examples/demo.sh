@@ -15,6 +15,9 @@ sensor=$(start sensor ./sensor) || die "the sensor did not start"
 sleep 1
 bridge=$(start bridge ./bridge) || die "the bridge did not start"
 echo "mochi $mochi, sensor $sensor, bridge $bridge"
+case "$(./sensorctl 2>&1)" in
+*"not permitted"*) die "this image enforces a security policy, which refuses the login user: run examples/run-demo.sh --policy on it" ;;
+esac
 sleep 2
 watch_ok 3 "readings flow from the C service through the bridge and MQTT"
 
