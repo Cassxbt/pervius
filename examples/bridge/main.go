@@ -153,6 +153,7 @@ func main() {
 			case r.Pid != last.Pid:
 				c.Restarts++
 				log.Printf("bridge: service restarted: pid %d -> %d", last.Pid, r.Pid)
+				pending = true
 			case r.Seq <= last.Seq:
 				c.Duplicates++
 			case r.Seq != last.Seq+1:
@@ -160,9 +161,12 @@ func main() {
 			}
 			last = r
 			// A service that restarted, or missed a setpoint sent while it
-			// could not be reached, is given the last one asked for.
-			if have && (pending || r.SetpointMC != setpoint) {
-				if err := set(conn, setpoint); err == nil {
+			// could not be reached, is given the last one asked for. Other
+			// clients' setpoints are left alone.
+			if have && pending {
+				if r.SetpointMC == setpoint {
+					pending = false
+				} else if err := set(conn, setpoint); err == nil {
 					pending = false
 					log.Printf("bridge: setpoint %d restored", setpoint)
 				}
