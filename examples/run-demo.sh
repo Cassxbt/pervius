@@ -76,7 +76,7 @@ got=$("$ssh" "cd $run && for f in *; do echo \"\$f \$(wc -c < \$f | tr -d ' ')\"
 # In the background, so that a signal here is handled at once. ssh's own
 # status is kept apart from tee's.
 rm -f "$out/ssh.status"
-{ "$ssh" "chmod +x $run/* && $run/$demo"; echo $? > "$out/ssh.status"; } | tee "$out/run.log" &
+{ rc=0; "$ssh" "chmod +x $run/* && $run/$demo" || rc=$?; echo $rc > "$out/ssh.status"; } | tee "$out/run.log" &
 tee=0
 wait $! || tee=$?
 ran=$(cat "$out/ssh.status" 2>/dev/null || echo none)
