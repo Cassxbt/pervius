@@ -81,11 +81,12 @@ func (s *Server) Close() error {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	err := syscall.NameDetach(s.attach)
-	// Their receive ids may be given to another channel's requests.
+	// Their receive ids may be given to another channel's requests. Receive
+	// checks closed under s.mu, so nothing is added once this is cleared.
 	s.mu.Lock()
 	clear(s.pending)
 	s.mu.Unlock()
+	err := syscall.NameDetach(s.attach)
 	if err != nil {
 		return fmt.Errorf("msg: close %s: %w", s.name, err)
 	}
@@ -168,6 +169,11 @@ func (s *Server) Receive(buf []byte) (*Request, error) {
 				copy(buf, in[:n])
 			}
 			s.mu.Lock()
+			if s.closed.Load() {
+				s.mu.Unlock()
+				syscall.MsgError(rcvid, int(syscall.EBADF))
+				return nil, ErrClosed
+			}
 			s.pending[rcvid] = true
 			s.mu.Unlock()
 			return &Request{Msg: buf[:n], Pid: int(info.Pid), rcvid: rcvid, srv: s}, nil

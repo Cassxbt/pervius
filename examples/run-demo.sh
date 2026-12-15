@@ -9,15 +9,21 @@
 #   examples/run-demo.sh [--policy]
 set -euo pipefail
 demo=demo.sh
+label=DEMO
 case "${1:-}" in
 "") ;;
---policy) demo=policy-demo.sh ;;
+--policy) label="POLICY DEMO"; demo=policy-demo.sh ;;
 *) echo "usage: $0 [--policy]"; exit 2 ;;
 esac
 [ $# -le 1 ] || { echo "usage: $0 [--policy]"; exit 2; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
 ssh="${PERVIUS_SSH:-$root/vm/ssh.sh}"
 out="$root/.tmp/demo"
+# One run at a time: they share the host build directory.
+mkdir -p "$root/.tmp"
+lock="$out.lock"
+mkdir "$lock" 2>/dev/null || { echo "another run-demo.sh is using $out (if none is running, remove $lock)"; exit 2; }
+trap 'rmdir "$lock"' EXIT
 rm -rf "$out"
 mkdir -p "$out"
 cd "$root/examples"
@@ -34,13 +40,14 @@ cp demo.sh policy-demo.sh demolib.sh "$out/"
 # cleanup removes only a directory that carries this run's mark.
 run=/tmp/pervius-demo.$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 mark=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+[[ "$mark" =~ ^[a-f0-9]{16}$ && "$run" =~ ^/tmp/pervius-demo\.[a-f0-9]{12}$ ]] || exit 2
 made=
 status=2
-# Removes the run directory if it carries this run's mark; one that does not
-# is removed only if empty (it was made here, before the mark was written).
+# A directory without this run's mark may belong to someone else: it is left
+# intact and reported. No directory at all needs no cleanup.
 # Bounded: a hung connection must not keep this script waiting.
 cleanup() {
-	"$ssh" "if [ \"\$(cat $run/.mark 2>/dev/null)\" = $mark ]; then { [ ! -x $run/$demo ] || $run/$demo stop; } && rm -rf $run; elif [ -d $run ] && [ -z \"\$(ls -A $run)\" ]; then rmdir $run; fi" &
+	"$ssh" "if [ \"\$(cat $run/.mark 2>/dev/null)\" = $mark ]; then { [ ! -x $run/$demo ] || $run/$demo stop; } && rm -rf $run; elif [ -e $run ]; then exit 2; fi" &
 	c=$!
 	for _ in $(seq 600); do
 		kill -0 $c 2>/dev/null || break
@@ -56,6 +63,7 @@ finish() {
 		echo "could not stop the run and remove $run on the guest"
 		[ $status -gt 2 ] || status=2
 	fi
+	rmdir "$lock"
 	exit $status
 }
 trap finish EXIT
@@ -82,9 +90,12 @@ wait $! || tee=$?
 ran=$(cat "$out/ssh.status" 2>/dev/null || echo none)
 # Only the demo's own last line says how it ended: ssh can also exit 0 or 1
 # when it is cut off, and exits 255 when it loses the guest.
-case "$tee:$ran:$(tail -1 "$out/run.log")" in
-0:0:"DEMO PASSED" | 0:0:"POLICY DEMO PASSED") status=0 ;;
-0:1:"DEMO FAILED: "[0-9]* | 0:1:"POLICY DEMO FAILED: "[0-9]*) status=1 ;;
-*) status=2 ;;
-esac
+last=$(tail -1 "$out/run.log") || exit 2
+if [ "$tee:$ran:$last" = "0:0:$label PASSED" ]; then
+    status=0
+elif [ "$tee:$ran" = 0:1 ] && [[ "$last" =~ ^"$label FAILED: "[1-9][0-9]*$ ]]; then
+    status=1
+else
+    status=2
+fi
 exit

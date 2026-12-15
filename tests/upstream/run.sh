@@ -169,7 +169,7 @@ for arg in "$@"; do
 	echo "$pkg: $counts$note"
 done
 
-trap - EXIT INT
+trap - EXIT INT TERM HUP
 rm -rf "$work" || { echo "cleanup failed: $work is left on this host"; worse 2; }
 "$ssh" "$clear && ! test -e $stage" || { echo "cleanup failed: $stage is left on the guest"; worse 2; }
 case $status in

@@ -12,7 +12,7 @@
 say "start Mochi MQTT (unmodified), the C sensor service and the Go bridge"
 mochi=$(start mochi "$run/mochi") || die "Mochi did not start"
 if ! sensor=$(start sensor "$run/sensor"); then
-	grep -q "Permission denied\|not permitted" sensor.log &&
+	grep -Eq "Permission denied|not permitted" sensor.log &&
 		die "this image enforces a security policy, which refuses the login user: run examples/run-demo.sh --policy on it"
 	die "the sensor did not start"
 fi

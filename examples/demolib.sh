@@ -103,6 +103,7 @@ strays() { # this run's programs still running that it never recorded
 
 cleanup() { # stop every recorded process that is still the one recorded
 	trap - EXIT HUP INT TERM PIPE
+	cleanup_rc=0
 	while read -r p rest; do
 		owned "$p" || continue
 		kill -9 "$p" 2>/dev/null
@@ -111,9 +112,12 @@ cleanup() { # stop every recorded process that is still the one recorded
 			sleep 0.1
 			i=$((i + 1))
 		done
-		owned "$p" && echo "cleanup: pid $p did not stop" >&2
-	done < "$pids"
-	return 0
+		if owned "$p"; then
+			echo "cleanup: pid $p did not stop" >&2
+			cleanup_rc=2
+		fi
+	done < "$pids" || return 2
+	return "$cleanup_rc"
 }
 
 # "stop" ends a run in this directory, as run-demo.sh does when it is
@@ -135,7 +139,7 @@ if [ "${1:-}" = stop ]; then
 		done
 		[ "$(identity "$p")" = "$id" ] && kill -KILL "$p" 2>/dev/null
 	fi
-	cleanup
+	cleanup || die "could not stop every recorded process"
 	s=$(strays)
 	[ -z "$s" ] || { echo "stop: left running, not recorded: $(echo $s)"; exit 2; }
 	exit 0
@@ -198,7 +202,7 @@ watch_ok() { # seconds what: watch, and require steady readings with nothing mis
 finish() { # name
 	s=$(strays)
 	[ -z "$s" ] || bad "processes this run started but did not record: $(echo $s)"
-	cleanup
+	cleanup || die "could not stop every recorded process"
 	echo
 	if [ $fails -eq 0 ]; then echo "$1 PASSED"; exit 0; fi
 	echo "$1 FAILED: $fails"
