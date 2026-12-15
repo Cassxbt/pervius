@@ -9,17 +9,17 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # sshd allows 10 sessions on a connection.
 opts=(-o UserKnownHostsFile="\"${here//%/%%}/known_hosts\"" -o StrictHostKeyChecking=yes -o LogLevel=ERROR
 	-o ControlMaster=auto -o ControlPath="~/.ssh/pervius-%p" -o ControlPersist=120
-	-o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+	-o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=15)
 mkdir -p -m 700 "$HOME/.ssh"
 if [ "${1:-}" = "--wait" ]; then
   [ $# -eq 1 ] || { echo "usage: vm/ssh.sh --wait" >&2; exit 2; }
   command -v sshpass >/dev/null || { echo "needs sshpass" >&2; exit 1; }
-  # New attempts start for 2 minutes; each gives up after 10 s, so the wait
+  # New attempts start for 2 minutes; each gives up after 15 s, so the wait
   # can run a little past 2 minutes. A wrong password or host key will not
   # come right by waiting, so those end it at once.
   while [ $SECONDS -lt 120 ]; do
     rc=0
-    err=$(sshpass -p qnxuser ssh -p 2222 "${opts[@]}" -o ConnectTimeout=10 qnxuser@127.0.0.1 true 2>&1) || rc=$?
+    err=$(sshpass -p qnxuser ssh -p 2222 "${opts[@]}" qnxuser@127.0.0.1 true 2>&1) || rc=$?
     [ $rc -eq 0 ] && exit 0
     case "$rc:$err" in
     5:*) echo "the guest refused the qnxuser password" >&2; exit 1 ;;

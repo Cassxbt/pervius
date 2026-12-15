@@ -8,6 +8,9 @@
 
 run=$(cd "$(dirname "$0")" && pwd)
 cd "$run" || exit 2
+# pidin shows the last 80 characters of a name; a longer one could not be
+# told apart, so the run's programs would not be found.
+[ ${#run} -le 68 ] || { echo "INCOMPLETE the run directory's path is too long for pidin to show (${#run} > 68 characters)"; exit 2; }
 pids="$run/pids"
 fails=0
 touch "$pids"

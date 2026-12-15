@@ -36,10 +36,23 @@ run=/tmp/pervius-demo.$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 mark=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 made=
 status=2
+# Removes the run directory if it carries this run's mark; one that does not
+# is removed only if empty (it was made here, before the mark was written).
+# Bounded: a hung connection must not keep this script waiting.
+cleanup() {
+	"$ssh" "if [ \"\$(cat $run/.mark 2>/dev/null)\" = $mark ]; then { [ ! -x $run/$demo ] || $run/$demo stop; } && rm -rf $run; elif [ -d $run ] && [ -z \"\$(ls -A $run)\" ]; then rmdir $run; fi" &
+	c=$!
+	for _ in $(seq 600); do
+		kill -0 $c 2>/dev/null || break
+		sleep 0.1
+	done
+	kill -9 $c 2>/dev/null || true
+	wait $c
+}
 finish() {
 	trap '' INT TERM HUP
 	pkill -P $$ 2>/dev/null || true
-	if [ -n "$made" ] && ! "$ssh" "[ \"\$(cat $run/.mark 2>/dev/null)\" = $mark ] && { [ ! -x $run/$demo ] || $run/$demo stop; } && rm -rf $run"; then
+	if [ -n "$made" ] && ! cleanup; then
 		echo "could not stop the run and remove $run on the guest"
 		[ $status -gt 2 ] || status=2
 	fi
@@ -49,8 +62,8 @@ trap finish EXIT
 trap 'status=130; exit' INT
 trap 'status=143; exit' TERM
 trap 'status=129; exit' HUP
-"$ssh" "mkdir $run && echo $mark > $run/.mark" || { echo "cannot make $run on the guest"; exit; }
 made=1
+"$ssh" "mkdir $run && echo $mark > $run/.mark" || { echo "cannot make $run on the guest"; exit; }
 for f in "$out"/*; do
 	"$ssh" --put "$f" "$run/$(basename "$f")" || { echo "cannot copy $f to the guest"; exit; }
 done
