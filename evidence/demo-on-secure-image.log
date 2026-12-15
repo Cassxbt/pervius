@@ -1,0 +1,5 @@
+
+== start Mochi MQTT (unmodified), the C sensor service and the Go bridge
+sensor: expected one new process of this run, found: 
+sensor: name_attach: Permission denied
+INCOMPLETE this image enforces a security policy, which refuses the login user: run examples/run-demo.sh --policy on it

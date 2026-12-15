@@ -1,11 +1,34 @@
 # Pervius
 
-Go for QNX 8.0. Pervius adds `GOOS=qnx` to the Go toolchain so Go programs build for QNX 8.0 on 64-bit ARM and run on its microkernel.
+Go for QNX 8.0. Pervius adds `GOOS=qnx` to the Go toolchain so Go programs build for QNX 8.0 on 64-bit ARM, run on its microkernel and speak its native message passing.
 
-> Work in progress, tested on QNX 8.0 for aarch64 in QEMU.
-> - **Runtime and standard library run on QNX:** files, directories, processes, signals, time, TCP and HTTP.
-> - **Real application:** [Mochi MQTT](https://github.com/mochi-mqtt/server) builds and runs on QNX with no changes to its source.
-> - **QNX message passing from Go:** the `msg` package lets Go programs serve and call native QNX services by name. A native C service, a Go bridge and unmodified Mochi recover from each other's failures, and a QNX security policy decides which processes may open the service's channel.
+QNX systems are built from services that talk by synchronous messages, many of them written in C. Pervius lets a Go program serve or call those services by name, so a C service can be replaced by a Go one under the same name while its compiled C client keeps working, unchanged.
+
+> Work in progress, tested on QNX 8.0 for aarch64 in QEMU; no hardware or x86_64 yet.
+
+## What it shows
+
+Every claim below has the unedited output of a real run in [`evidence/`](evidence/).
+
+| Claim | Proof |
+|---|---|
+| A C service is replaced by a Go one under the same QNX name; the unchanged C client `sensorctl` reads the restored setpoint from the new process | [`evidence/demo.log`](evidence/demo.log): the service pid changes, `setpoint 26.000 C` read back from the Go service |
+| A Go client's send times out while the service is not receiving, instead of hanging | same log: "the bridge timed out 9 times instead of hanging" |
+| Unmodified [Mochi MQTT](https://github.com/mochi-mqtt/server) v2.7.9 builds from its own source and runs on QNX, and readings recover after each part is killed | same log, last three sections |
+| A QNX security policy refuses the same client as `intruder_t` (`EPERM` at `name_open`), the refused write has no effect, and the same request then succeeds as `bridge_t` | [`evidence/policy-secure.log`](evidence/policy-secure.log) |
+| The policy check is real: on an image that enforces nothing, the same script fails | [`evidence/policy-open.log`](evidence/policy-open.log) |
+| Go's own tests for nine core packages run on QNX: 909 passed, 26 failed, 38 skipped (top-level tests). The table below gives the known causes; one DNS case was unexpected, see `evidence/README.md` | [`evidence/upstream-tests.log`](evidence/upstream-tests.log), [`evidence/README.md`](evidence/README.md) and the table below |
+
+## QNX technologies used
+
+| QNX feature | Where |
+|---|---|
+| Native message passing: `name_attach`, `name_open`, `MsgSend`, `MsgReceive`, `MsgReply`, `MsgError`, pulses, `MsgInfo` | `patches/0025`, `patches/0027` (Go `syscall`), [`msg/msg.go`](msg/msg.go) |
+| `TimerTimeout` armed with the send in one kernel call | `patches/0026` |
+| Security policies (`secpol`, `on -T`) built into the image with `mkqnximage --secpol` | [`vm/secpol/policy.txt`](vm/secpol/policy.txt), [`vm/make-image.sh`](vm/make-image.sh), [`examples/policy-demo.sh`](examples/policy-demo.sh) |
+| QNX's C library, `libsocket`, POSIX threads and semaphores, `qcc` linking | `patches/0001` to `0024` |
+
+Without QNX message passing the demo has no mechanism: the C client and both services find each other only through `/dev/name/local/pervius-sensor`.
 
 ## How it works
 
@@ -136,6 +159,10 @@ QNX images ship no CA bundle. Programs that verify TLS certificates need `SSL_CE
 | `examples/` | The native C service, the Go bridge and service, and the recovery and policy demos |
 | `tests/` | Runtime, library and message-passing tests, the suites that run them on QNX, and a runner for Go's own tests |
 | `tools/` | Checks that measure what an application needs from QNX |
+
+## Hackathon
+
+Built for the [QNX Global Hackathon](https://qnx.devpost.com/) (Open-Source Contribution & Ports), during the submission period, by cassxbt. The upstream project is Go (https://go.googlesource.com/go); this is a new repository of patches, not a fork. No pull request to Go was opened: Go accepts new ports only through its proposal process, which needs maintainers and a builder.
 
 ## Notes
 

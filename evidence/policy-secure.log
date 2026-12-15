@@ -1,0 +1,41 @@
+
+== start Mochi, the sensor as sensor_t and the bridge as bridge_t
+mochi 1114134, sensor 1454103, bridge 1806360
+ok   the service runs as sensor_t and the bridge as bridge_t
+
+== an observer subscribes for the whole comparison
+
+== allowed: the client as bridge_t reads, and sets 25 C
+ok   bridge_t reads the service
+seq 25 pid 1454103 value 19.947 C setpoint 20.000 C
+seq 26 pid 1454103 value 19.958 C setpoint 20.000 C
+setpoint 25000
+ok   bridge_t sets 25 C
+ok   the service has the allowed setpoint: seq 28 pid 1454103 value 20.613 C setpoint 25.000 C
+
+== denied: the same client as intruder_t, and as the login user
+ok   intruder_t setting 99 C is refused: sensorctl: name_open pervius-sensor: Operation not permitted
+ok   intruder_t reading is refused: sensorctl: name_open pervius-sensor: Operation not permitted
+ok   the login user reading is refused: sensorctl: name_open pervius-sensor: Operation not permitted
+ok   the refused write left the setpoint at 25 C: seq 30 pid 1454103 value 21.622 C setpoint 25.000 C
+
+== allowed: the same 99 C request as bridge_t
+setpoint 99000
+ok   bridge_t sets 99 C
+ok   the service has the setpoint only the allowed type could set: seq 32 pid 1454103 value 39.885 C setpoint 99.000 C
+
+== denied: the Go bridge itself, started as intruder_t
+ok   the Go client gets EPERM from msg.Dial
+ok   the intruder bridge (pid 2854938) is gone
+
+== allowed again: bridge_t still reads
+ok   bridge_t reads the service after the refusals: seq 44 pid 1454103 value 87.325 C setpoint 99.000 C
+
+== what the observer saw
+watch: subscribed
+watch: 80 readings, service pids [1454103], missing 6, repeated 0; last value 99.25 C, setpoint 99.00 C; bridge {Reads:101 Failures:0 Reconnects:1 Restarts:0 Gaps:6 Duplicates:0 PublishFailures:0}
+ok   the observer ended cleanly with one summary
+ok   the allowed bridge published 80 readings in 16 s
+ok   every gap in the stream (6) is one of this run's 6 permitted native reads
+
+POLICY DEMO PASSED

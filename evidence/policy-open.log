@@ -1,0 +1,41 @@
+
+== start Mochi, the sensor as sensor_t and the bridge as bridge_t
+mochi 1191959, sensor 1531928, bridge 1884185
+ok   the service runs as sensor_t and the bridge as bridge_t
+
+== an observer subscribes for the whole comparison
+
+== allowed: the client as bridge_t reads, and sets 25 C
+ok   bridge_t reads the service
+seq 27 pid 1531928 value 20.010 C setpoint 20.000 C
+seq 28 pid 1531928 value 19.989 C setpoint 20.000 C
+setpoint 25000
+ok   bridge_t sets 25 C
+ok   the service has the allowed setpoint: seq 30 pid 1531928 value 21.144 C setpoint 25.000 C
+
+== denied: the same client as intruder_t, and as the login user
+FAIL intruder_t setting 99 C was allowed: setpoint 99000
+FAIL intruder_t reading was allowed: seq 31 pid 1531928 value 30.949 C setpoint 99.000 C
+FAIL the login user reading was allowed: seq 32 pid 1531928 value 39.519 C setpoint 99.000 C
+FAIL the refused write left the setpoint at 25 C: expected pid 1531928 with setpoint 25.000, got: seq 113 pid 1531928 value 99.150 C setpoint 99.000 C
+
+== allowed: the same 99 C request as bridge_t
+setpoint 99000
+ok   bridge_t sets 99 C
+ok   the service has the setpoint only the allowed type could set: seq 116 pid 1531928 value 99.067 C setpoint 99.000 C
+
+== denied: the Go bridge itself, started as intruder_t
+FAIL the Go bridge as intruder_t was not refused
+ok   the intruder bridge (pid 4251675) is gone
+
+== allowed again: bridge_t still reads
+ok   bridge_t reads the service after the refusals: seq 175 pid 1531928 value 99.156 C setpoint 99.000 C
+
+== what the observer saw
+watch: subscribed
+watch: 103 readings, service pids [1531928], missing 39, repeated 0; last value 99.05 C, setpoint 99.00 C; bridge {Reads:23 Failures:0 Reconnects:1 Restarts:0 Gaps:22 Duplicates:0 PublishFailures:0}
+ok   the observer ended cleanly with one summary
+ok   the allowed bridge published 103 readings in 16 s
+FAIL gaps in the stream (39) differ from this run's permitted native reads (38)
+
+POLICY DEMO FAILED: 6

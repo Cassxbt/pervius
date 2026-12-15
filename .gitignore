@@ -16,3 +16,4 @@ result*.txt
 
 # QNX installers are licensed downloads, never committed
 /qnx-setup-*.run
+!evidence/*.log

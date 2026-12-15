@@ -1,0 +1,50 @@
+
+== start Mochi MQTT (unmodified), the C sensor service and the Go bridge
+mochi 3362838, sensor 3739671, bridge 4087832
+watch: subscribed
+watch: 15 readings, service pids [3739671], missing 0, repeated 0; last value 19.97 C, setpoint 20.00 C; bridge {Reads:30 Failures:0 Reconnects:1 Restarts:0 Gaps:0 Duplicates:0 PublishFailures:0}
+ok   readings flow from the C service through the bridge and MQTT
+
+== set the setpoint to 30 C over MQTT; the bridge sends it to the C service
+ok   the C service reports the new setpoint: seq 37 pid 3739671 value 25.675 C setpoint 30.000 C
+
+== the C service stops answering for 5 s (SIGUSR1, a pause before its next receive); a setpoint of 26 C arrives meanwhile
+ok   the bridge timed out 9 times instead of hanging
+watch: subscribed
+watch: 10 readings, service pids [3739671], missing 0, repeated 0; last value 25.95 C, setpoint 26.00 C; bridge {Reads:66 Failures:9 Reconnects:10 Restarts:0 Gaps:1 Duplicates:0 PublishFailures:0}
+ok   readings resume after the pause
+ok   the setpoint sent during the pause reached the C service: seq 68 pid 3739671 value 25.974 C setpoint 26.000 C
+
+== kill the C service; start the Go implementation of the same service
+ok   C sensor service (pid 3739671) is gone
+gosensor 4812823
+ok   the bridge reconnected to the new service
+ok   the native client reads the restored setpoint from the Go service: seq 4 pid 4812823 value 21.941 C setpoint 26.000 C
+watch: subscribed
+watch: 15 readings, service pids [4812823], missing 0, repeated 0; last value 25.67 C, setpoint 26.00 C; bridge {Reads:86 Failures:10 Reconnects:11 Restarts:1 Gaps:3 Duplicates:0 PublishFailures:0}
+ok   readings flow from the Go service
+
+== kill the bridge; the service keeps serving other clients
+ok   bridge (pid 4087832) is gone
+ok   the C client reads from the Go service with the bridge gone
+seq 22 pid 4812823 value 25.654 C setpoint 26.000 C
+seq 23 pid 4812823 value 25.705 C setpoint 26.000 C
+seq 24 pid 4812823 value 25.754 C setpoint 26.000 C
+bridge 5378072
+watch: subscribed
+watch: 15 readings, service pids [4812823], missing 0, repeated 0; last value 25.81 C, setpoint 26.00 C; bridge {Reads:34 Failures:0 Reconnects:1 Restarts:0 Gaps:0 Duplicates:0 PublishFailures:0}
+ok   readings flow through the new bridge
+
+== kill Mochi; start it again
+ok   Mochi (pid 3362838) is gone
+mochi 5885974
+ok   the bridge saw the broker go
+watch: subscribed
+watch: 15 readings, service pids [4812823], missing 0, repeated 0; last value 25.97 C, setpoint 26.00 C; bridge {Reads:79 Failures:0 Reconnects:1 Restarts:0 Gaps:0 Duplicates:0 PublishFailures:5}
+ok   readings flow through the restarted broker
+
+== stop everything
+16:14:03.767150 bridge: software termination signal, stopping: {Reads:80 Failures:0 Reconnects:1 Restarts:0 Gaps:0 Duplicates:0 PublishFailures:5}
+
+DEMO PASSED
+exit 0

@@ -1,0 +1,10 @@
+crypto/rand: pass=17 fail=0 skip=0
+fmt: pass=68 fail=0 skip=0
+io: pass=72 fail=0 skip=0
+path/filepath: pass=50 fail=0 skip=2
+time: pass=181 fail=0 skip=2
+os/signal: pass=17 fail=1 skip=1 all failures expected.
+syscall: pass=19 fail=2 skip=3 all failures expected.
+os: pass=224 fail=17 skip=13 all failures expected.
+net: pass=261 fail=6 skip=17 FAILED: TestLookupNoSuchHost/LookupNS_NODATA TestLookupNoSuchHost/LookupNS_NODATA/default_resolver.
+result: unexpected test results
