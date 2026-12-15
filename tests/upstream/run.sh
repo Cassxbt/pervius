@@ -14,8 +14,8 @@
 #
 # Exit status: 0 if every package ran to the end with no failure beyond
 # those expected; 1 if a test failed unexpectedly or an expected failure
-# passed; 2 if a build, copy, run or cleanup did not complete; 130 if
-# interrupted. One run at a time: runs share tests/upstream/out.
+# passed; 2 if a build, copy, run or cleanup did not complete; 130, 143 or
+# 129 if interrupted. One run at a time: runs share tests/upstream/out.
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 ssh="${PERVIUS_SSH:-$root/vm/ssh.sh}" # another guest: PERVIUS_SSH=its ssh.sh
@@ -55,6 +55,8 @@ clear="chmod -R u+rwx $stage 2>/dev/null; rm -rf $stage"
 trap 'rm -rf "$work"; "$ssh" "$clear"' EXIT
 # ssh exits 255 on Ctrl-C, which would only move on to the next package.
 trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 status=0
 worse() { [ "$1" -gt "$status" ] && status=$1; }

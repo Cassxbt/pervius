@@ -20,7 +20,8 @@ img="$here/aarch64"
 for tool in docker qemu-system-aarch64 sshpass; do
 	command -v "$tool" >/dev/null || { echo "needs $tool"; exit 1; }
 done
-docker exec qnx-build bash -c 'test -f ~/qnx800/qnxsdp-env.sh' || { echo "no SDP in the qnx-build container: run env/setup-container.sh, then env/install-sdp.sh in it"; exit 1; }
+[ "$(docker inspect -f '{{.State.Running}}' qnx-build 2>/dev/null)" = true ] || { echo "the qnx-build container is not running: start it (docker start qnx-build) or run env/setup-container.sh"; exit 1; }
+docker exec qnx-build bash -c 'test -f ~/qnx800/qnxsdp-env.sh' || { echo "no SDP in the qnx-build container: run env/install-sdp.sh in it"; exit 1; }
 [ ! -e "$img" ] || { echo "$img exists: remove it to build a new image"; exit 1; }
 
 mkdir "$img"

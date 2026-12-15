@@ -7,7 +7,7 @@
 set -uo pipefail
 
 clt="$HOME/qnx/qnxsoftwarecenter/qnxsoftwarecenter_clt"
-packages="${PACKAGES:-com.qnx.qnx800.target.qemuvirt}"
+packages="${PACKAGES-com.qnx.qnx800.target.qemuvirt}" # set but empty names nothing, and is refused
 log="$(cd "$(dirname "$0")" && pwd)/install-packages.log"
 [ -x "$clt" ] || { echo "no QNX Software Center at $clt: install it first (see the README)"; exit 1; }
 set -f
