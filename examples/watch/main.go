@@ -30,6 +30,9 @@ type reading struct {
 		Restarts   int `json:"service_restarts"`
 		Gaps       int `json:"gaps"`
 		Duplicates int `json:"duplicates"`
+		// Readings the broker did not confirm; counted after the reading
+		// that carries the count was published.
+		PublishFailures int `json:"publish_failures"`
 	} `json:"bridge"`
 }
 
@@ -78,6 +81,7 @@ func main() {
 		fmt.Println("watch: subscribe:", sub.Error())
 		os.Exit(1)
 	}
+	fmt.Println("watch: subscribed")
 	setGiven := false
 	flag.Visit(func(f *flag.Flag) { setGiven = setGiven || f.Name == "set" })
 	if setGiven {

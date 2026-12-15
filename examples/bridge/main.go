@@ -50,8 +50,7 @@ type counts struct {
 	Restarts   int `json:"service_restarts"`
 	Gaps       int `json:"gaps"`
 	Duplicates int `json:"duplicates"`
-	// Readings Paho could not hand to the broker; the bridge does not keep
-	// them for later.
+	// Readings the broker did not confirm within the timeout.
 	PublishFailures int `json:"publish_failures"`
 }
 
@@ -167,6 +166,8 @@ func main() {
 			binary.LittleEndian.PutUint16(req, sensorRead)
 			if _, err := conn.SendTimeout(req, reply, timeout); err != nil {
 				c.Failures++
+				now := c
+				snapshot.Store(&now)
 				log.Printf("bridge: read: %v", err)
 				conn.Close()
 				conn = nil
@@ -200,15 +201,16 @@ func main() {
 					log.Printf("bridge: setpoint %d restored", setpoint)
 				}
 			}
-			now := c
-			snapshot.Store(&now)
 			payload, _ := json.Marshal(struct {
 				reading
 				Bridge counts `json:"bridge"`
 			}{r, c})
-			if t := client.Publish("pervius/sensor", 1, false, payload); t.WaitTimeout(timeout) && t.Error() != nil {
+			// A timeout, as when the broker is gone, counts as well as an error.
+			if t := client.Publish("pervius/sensor", 1, false, payload); !t.WaitTimeout(timeout) || t.Error() != nil {
 				c.PublishFailures++
 			}
+			now := c
+			snapshot.Store(&now)
 		}
 	}
 }
