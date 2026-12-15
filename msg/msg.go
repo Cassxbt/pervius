@@ -59,17 +59,18 @@ func Listen(name string) (*Server, error) {
 
 // Close removes the name. Receive calls in progress return ErrClosed.
 // Requests received and not yet answered can no longer be answered: their
-// clients' sends fail.
+// clients' sends fail, and Reply or Error on them return an error.
 func (s *Server) Close() error {
 	if s.closed.Swap(true) {
 		return ErrClosed
 	}
 	// Wake a goroutine blocked in MsgReceive and wait for it to leave, so
 	// that none is about to enter MsgReceive when the channel id is freed
-	// for another server to reuse. If it cannot be woken (the pulse needs a
-	// connection, which a full connection table or a security policy can
-	// refuse), it is blocked in the kernel, and removing the channel wakes
-	// it with an error.
+	// for another server to reuse. The pulse needs a connection, which a
+	// full connection table or a security policy can refuse. Close then
+	// waits about a second and removes the channel anyway; a goroutine
+	// blocked in MsgReceive is woken by that with an error. One that was
+	// about to enter MsgReceive at that moment is not covered.
 	for i := 0; i < 100; i++ {
 		if s.recv.TryLock() {
 			defer s.recv.Unlock()
@@ -80,7 +81,12 @@ func (s *Server) Close() error {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := syscall.NameDetach(s.attach); err != nil {
+	err := syscall.NameDetach(s.attach)
+	// Their receive ids may be given to another channel's requests.
+	s.mu.Lock()
+	clear(s.pending)
+	s.mu.Unlock()
+	if err != nil {
 		return fmt.Errorf("msg: close %s: %w", s.name, err)
 	}
 	return nil
@@ -170,15 +176,16 @@ func (s *Server) Receive(buf []byte) (*Request, error) {
 }
 
 // pulse handles the kernel's notices on the channel name_attach made.
-// Clients can send pulses with these codes too, so each is checked against
-// the kernel's own state before it is acted on.
+// Clients can send pulses with these codes too.
 func (s *Server) pulse(p []byte) {
 	switch int8(p[4]) {
 	case syscall.PULSE_CODE_DISCONNECT:
-		// A client is gone: release its server connection. Detaching a
-		// connection that is still in use only fails that client's sends.
+		// A client is gone: release its server connection. A forged notice
+		// is harmless: the kernel refuses to detach a connection still in
+		// use (EBUSY).
 		syscall.ConnectDetach(int(int32(binary.LittleEndian.Uint32(p[16:20]))))
 	case syscall.PULSE_CODE_UNBLOCK:
+		// Acted on only if the kernel confirms the client asked.
 		rcvid := int64(binary.LittleEndian.Uint64(p[8:16]))
 		var info syscall.MsgInfo
 		if syscall.GetMsgInfo(rcvid, &info) != nil || info.Flags&syscall.NTO_MI_UNBLOCK_REQ == 0 {
@@ -208,6 +215,9 @@ var errAnswered = errors.New("msg: reply: request already answered")
 // Reply unblocks the sender, which receives status and data. The status
 // must not be negative: C clients read a negative status as an error.
 func (r *Request) Reply(status int64, data []byte) error {
+	if r == nil || r.srv == nil {
+		return errAnswered
+	}
 	if status < 0 {
 		return fmt.Errorf("msg: reply: negative status %d", status)
 	}
@@ -223,6 +233,9 @@ func (r *Request) Reply(status int64, data []byte) error {
 // Error unblocks the sender, whose Send returns errno. It must be a
 // positive errno; use Reply for success.
 func (r *Request) Error(errno syscall.Errno) error {
+	if r == nil || r.srv == nil {
+		return errAnswered
+	}
 	if errno == 0 || errno > math.MaxInt32 {
 		return fmt.Errorf("msg: reply: invalid errno %d", uintptr(errno))
 	}
@@ -260,9 +273,10 @@ func Dial(name string) (*Conn, error) {
 
 // Close closes the connection. Later calls return ErrClosed. Close does not
 // wait for, or interrupt, a send in progress: the connection is released
-// when the last one returns. A second Close returns ErrClosed even if the
-// first failed, since the connection id may already belong to another
-// connection.
+// when the last one returns, which a server holding a request can put off
+// indefinitely, and an error releasing it then is not reported. A second
+// Close returns ErrClosed even if the first failed, since the connection id
+// may already belong to another connection.
 func (c *Conn) Close() error {
 	s := c.state
 	if s == nil {
@@ -314,7 +328,8 @@ func (s *conn) release() {
 // Send sends msg and waits for the reply, which is read into reply. It
 // returns the status the server replied with. A reply longer than reply is
 // cut to fit. Signals do not interrupt it: they are held off on the sending
-// thread until it returns. Send never sends a message twice.
+// thread until it returns (so a server-side EINTR is the server's answer).
+// One call sends the message once; it never retries.
 func (c *Conn) Send(msg, reply []byte) (int64, error) {
 	// Sent like SendTimeout, with no practical limit, so that signals are
 	// held off and cannot fail it.
@@ -322,11 +337,13 @@ func (c *Conn) Send(msg, reply []byte) (int64, error) {
 }
 
 // SendTimeout is Send, failing with ETIMEDOUT if the request has not been
-// answered within d. The bound always holds until the server receives the
-// request. After that the server decides: a msg Server releases a client
-// that gave up while some goroutine is receiving, but a server that has
-// stopped, or ignores the kernel's notice, holds the client until it
-// replies. A request that timed out may still have been carried out.
+// answered within d. A send waits in two states. Until the server receives
+// the request (SEND-blocked), the bound always holds. Once it has received
+// it (REPLY-blocked), the server decides: a msg Server releases a client
+// that gave up while some goroutine is in Receive, but a server that is
+// not receiving, or ignores the kernel's notice, holds the client until it
+// replies, however late. A request that timed out may still have been
+// carried out, so ETIMEDOUT does not mean nothing changed.
 func (c *Conn) SendTimeout(msg, reply []byte, d time.Duration) (int64, error) {
 	if d <= 0 {
 		if _, err := c.acquire(); err != nil {

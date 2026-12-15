@@ -349,12 +349,14 @@ func TestSystemMessagesAndSizes(t *testing.T) {
 // A request is answered once; negative statuses and Error(0) are refused
 // because the client would read them as something else.
 func TestAnswerOnce(t *testing.T) {
-	var results [4]error
+	done := make(chan [4]error, 1)
 	s := serve(t, func(req *Request) {
+		var results [4]error
 		results[0] = req.Reply(-2, nil)
 		results[1] = req.Error(0)
 		results[2] = req.Reply(5, nil)
 		results[3] = req.Reply(6, nil)
+		done <- results
 	})
 	c, err := Dial(s.name)
 	if err != nil {
@@ -365,6 +367,7 @@ func TestAnswerOnce(t *testing.T) {
 	if err != nil || status != 5 {
 		t.Fatalf("status %d, %v", status, err)
 	}
+	results := <-done
 	if results[0] == nil || results[1] == nil || results[2] != nil || results[3] == nil {
 		t.Fatalf("Reply(-2) %v, Error(0) %v, Reply(5) %v, second Reply %v", results[0], results[1], results[2], results[3])
 	}
@@ -485,11 +488,13 @@ func TestSignalsDoNotInterrupt(t *testing.T) {
 
 // Error accepts only positive errnos that fit the client's int.
 func TestErrorRange(t *testing.T) {
-	var results [3]error
+	done := make(chan [3]error, 1)
 	s := serve(t, func(req *Request) {
+		var results [3]error
 		results[0] = req.Error(syscall.Errno(^uintptr(0)))
 		results[1] = req.Error(syscall.Errno(1<<32 + 5))
 		results[2] = req.Error(syscall.EIO)
+		done <- results
 	})
 	c, err := Dial(s.name)
 	if err != nil {
@@ -499,6 +504,7 @@ func TestErrorRange(t *testing.T) {
 	if _, err := c.SendTimeout(message(4), nil, time.Second); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("client: %v", err)
 	}
+	results := <-done
 	if results[0] == nil || results[1] == nil || results[2] != nil {
 		t.Fatalf("Error(^0) %v, Error(1<<32+5) %v, Error(EIO) %v", results[0], results[1], results[2])
 	}
