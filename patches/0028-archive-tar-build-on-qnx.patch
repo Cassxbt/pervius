@@ -1,0 +1,28 @@
+From e1de1a25bf46a27a8943060cc1430333ecc17094 Mon Sep 17 00:00:00 2001
+From: cassxbt <cassxbt@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 05:00:52 -0500
+Subject: [PATCH 28/28] archive/tar: build on qnx
+
+stat_unix.go reads access and change times through statAtime and
+statCtime, which no file defined for qnx. Its Stat_t has Atim and Ctim
+timespecs, as stat_actime1.go expects.
+---
+ src/archive/tar/stat_actime1.go | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/archive/tar/stat_actime1.go b/src/archive/tar/stat_actime1.go
+index c4c2480..faae12a 100644
+--- a/src/archive/tar/stat_actime1.go
++++ b/src/archive/tar/stat_actime1.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || linux || dragonfly || openbsd || solaris
++//go:build aix || linux || dragonfly || openbsd || solaris || qnx
+ 
+ package tar
+ 
+-- 
+2.50.1 (Apple Git-155)
+

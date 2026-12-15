@@ -1,7 +1,7 @@
-From 353b2524865c6bdd3c5d803f451d29828308870b Mon Sep 17 00:00:00 2001
+From 3e2dd09e14a112bf552d0160be1df2a03c6868b2 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 12:01:07 -0500
-Subject: [PATCH 22/23] net: report qnx interface addresses as other ports do
+Subject: [PATCH 22/28] net: report qnx interface addresses as other ports do
 
 Return IPv4 addresses in the 16-byte form, keep addresses whose netmask
 the stack shortened to nothing, and bound link addresses by sdl_len.

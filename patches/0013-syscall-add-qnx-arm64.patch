@@ -1,7 +1,7 @@
-From f64a90c1bf955ba2ac7a3acce348bf5ddaccddb8 Mon Sep 17 00:00:00 2001
+From 5bd77b80655bf60d7fd5c5f97b9eca581090e2a7 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 03:18:50 -0500
-Subject: [PATCH 13/17] syscall: add qnx/arm64
+Subject: [PATCH 13/28] syscall: add qnx/arm64
 
 Calls go through libc and libsocket. QNX's sockets carry a BSD length
 byte, and its wait status follows sys/wait.h. Exec goes through libc,

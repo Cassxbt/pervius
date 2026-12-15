@@ -1,7 +1,7 @@
-From 57e5dbbe1c5341da56f9185e8f956af6499f6e2a Mon Sep 17 00:00:00 2001
+From 5dccd9746feea1bb2f4e277b63869f25aa3840ff Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 12:01:07 -0500
-Subject: [PATCH 23/23] net, os, runtime, syscall: enable more tests on qnx
+Subject: [PATCH 23/28] net, os, runtime, syscall: enable more tests on qnx
 
 ---
  src/net/writev_test.go                         | 2 +-

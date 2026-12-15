@@ -1,7 +1,8 @@
-From d91a6551effb0ec18be9fa5b376b3f83b1cfdb37 Mon Sep 17 00:00:00 2001
+From 485831fcb537ed81b0cc0a21a8bc3cdeaf686ea3 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 03:51:32 -0500
-Subject: [PATCH] os: lock the qnx directory reader and keep the stat hooks
+Subject: [PATCH 19/28] os: lock the qnx directory reader and keep the stat
+ hooks
 
 Hold a mutex while reading, as dir_unix.go does, so Close or Seek cannot
 free the DIR, or reuse its descriptor number, under a running read. Stat

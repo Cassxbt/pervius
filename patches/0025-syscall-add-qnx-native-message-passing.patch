@@ -1,7 +1,7 @@
-From 09c527443e4a056300aba66e6f815032ffa3b9b1 Mon Sep 17 00:00:00 2001
+From ed0a6ac2ff152f3686324bd9640560f9867b1ed8 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 04:04:44 -0500
-Subject: [PATCH] syscall: add qnx native message passing
+Subject: [PATCH 25/28] syscall: add qnx native message passing
 
 Channels, connections, MsgSend, MsgReceive, MsgReply, MsgError,
 pulses, TimerTimeout and the name_attach family, from libc like every

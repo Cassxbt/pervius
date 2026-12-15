@@ -1,7 +1,7 @@
-From f0c4c1b9f037240630199eb7ff4515c4fe15bd42 Mon Sep 17 00:00:00 2001
+From 81ee95a7fc58933d90286244026e8afe8acd167d Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 12:01:07 -0500
-Subject: [PATCH 21/23] runtime, syscall: keep exec from being interrupted on
+Subject: [PATCH 21/28] runtime, syscall: keep exec from being interrupted on
  qnx
 
 QNX's execve is a message to the process manager and returns EINTR if a

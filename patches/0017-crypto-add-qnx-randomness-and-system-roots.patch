@@ -1,7 +1,7 @@
-From d2444dbb7ac311c7704ec668c9f8ca32148e2305 Mon Sep 17 00:00:00 2001
+From 220854c5e5e416bba6521673e70fae3cb7f0a9ee Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 03:18:50 -0500
-Subject: [PATCH 17/17] crypto: add qnx randomness and system roots
+Subject: [PATCH 17/28] crypto: add qnx randomness and system roots
 
 Randomness comes from /dev/urandom. QNX images ship no CA bundle, so
 the roots are OpenSSL's usual locations, overridable with SSL_CERT_FILE

@@ -1,7 +1,7 @@
-From 26d7e37b7e55e677a304323f8d759403778946ea Mon Sep 17 00:00:00 2001
+From b301de3ed1c1273879ee7ee5898f7cb2b6580e4f Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 09:20:15 -0500
-Subject: [PATCH 09/17] runtime: name the missing ability when qnx denies
+Subject: [PATCH 09/28] runtime: name the missing ability when qnx denies
  MAP_FIXED
 
 The heap relies on MAP_FIXED, which a QNX security policy can withhold

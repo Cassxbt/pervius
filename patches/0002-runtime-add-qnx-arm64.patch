@@ -1,7 +1,7 @@
 From d28e87890a4aad87d4d8314f7773dd55dee38696 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 01:51:57 -0500
-Subject: [PATCH 02/17] runtime: add qnx/arm64
+Subject: [PATCH 02/28] runtime: add qnx/arm64
 
 The runtime reaches QNX through libc, like openbsd: trampolines in
 sys_qnx_arm64.s convert to the C ABI, g lives in TPIDR_EL0 TLS (local-exec,

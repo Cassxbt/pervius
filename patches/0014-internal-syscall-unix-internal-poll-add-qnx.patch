@@ -1,7 +1,7 @@
-From d823dfbddf826c10b15ec3d0d61b73875149f2f1 Mon Sep 17 00:00:00 2001
+From f4398d81dddc5eeba4650ab376c983854774f784 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 03:18:50 -0500
-Subject: [PATCH 14/17] internal/syscall/unix, internal/poll: add qnx
+Subject: [PATCH 14/28] internal/syscall/unix, internal/poll: add qnx
 
 Adds the *at calls, getifaddrs from libsocket, and fdopendir for the
 directory reader. Accept uses accept4, which QNX provides.

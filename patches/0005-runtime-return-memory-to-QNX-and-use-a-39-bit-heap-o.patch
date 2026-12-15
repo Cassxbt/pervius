@@ -1,7 +1,7 @@
-From 6cea412673004bbcbe036d184b2156159ba43979 Mon Sep 17 00:00:00 2001
+From 5ee5929ee3c5ee1967fd37f209fd3676e25152d1 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:40:43 -0500
-Subject: [PATCH 05/17] runtime: return memory to QNX and use a 39-bit heap on
+Subject: [PATCH 05/28] runtime: return memory to QNX and use a 39-bit heap on
  qnx/arm64
 
 QNX 8 commits anonymous memory when it is mapped, not when it is first

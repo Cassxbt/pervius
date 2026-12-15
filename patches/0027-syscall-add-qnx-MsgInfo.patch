@@ -1,7 +1,7 @@
-From eec63eec8ee8a80d2c80b7a4390cd9a3d2b5b65d Mon Sep 17 00:00:00 2001
+From 5003789350ab5c2500e6dcf413d4c9fd20fceed0 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 07:16:01 -0500
-Subject: [PATCH 27/27] syscall: add qnx MsgInfo
+Subject: [PATCH 27/28] syscall: add qnx MsgInfo
 
 A server reads a request's MsgInfo to see whether its client has asked
 to be unblocked (NTO_MI_UNBLOCK_REQ), which an unblock pulse alone does
@@ -15,7 +15,7 @@ not prove: any client can send a pulse with that code.
  5 files changed, 19 insertions(+)
 
 diff --git a/src/syscall/syscall_qnx.go b/src/syscall/syscall_qnx.go
-index 13d92e1..0863588 100644
+index 3c2bbf5..2f92775 100644
 --- a/src/syscall/syscall_qnx.go
 +++ b/src/syscall/syscall_qnx.go
 @@ -760,6 +760,7 @@ func sendfile(outfd int, infd int, offset *int64, count int) (written int, err e

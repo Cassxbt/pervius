@@ -1,7 +1,7 @@
-From cde5aee768543f0dcba1177bcea43f7f5bef7f2a Mon Sep 17 00:00:00 2001
+From 565c342683b9735db4bd1e2ac80ab472abb6f0d8 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:40:43 -0500
-Subject: [PATCH 03/17] runtime: compare 32-bit C results in qnx/arm64
+Subject: [PATCH 03/28] runtime: compare 32-bit C results in qnx/arm64
  trampolines
 
 AAPCS64 returns a C int in W0 and leaves the upper half of X0
@@ -12,11 +12,11 @@ interrupted poll returned -1 instead of -EINTR, which netpoll treats as
 fatal. Compare the low 32 bits, as sem_clockwait already did. mmap
 (pointer) and read/write (ssize_t) keep the 64-bit comparison.
 ---
- src/runtime/sys_qnx_arm64.s | 14 +++++++-------
- 1 file changed, 7 insertions(+), 7 deletions(-)
+ src/runtime/sys_qnx_arm64.s | 16 ++++++++--------
+ 1 file changed, 8 insertions(+), 8 deletions(-)
 
 diff --git a/src/runtime/sys_qnx_arm64.s b/src/runtime/sys_qnx_arm64.s
-index d673cdd..ea79ef0 100644
+index d673cdd..399fc7d 100644
 --- a/src/runtime/sys_qnx_arm64.s
 +++ b/src/runtime/sys_qnx_arm64.s
 @@ -192,7 +192,7 @@ TEXT runtime·munmap_trampoline(SB),NOSPLIT,$0
@@ -73,6 +73,15 @@ index d673cdd..ea79ef0 100644
  	BNE	3(PC)
  	MOVD	$0, R0			// crash on failure
  	MOVD	R0, (R0)
+@@ -325,7 +325,7 @@ TEXT runtime·sigprocmask_trampoline(SB),NOSPLIT,$0
+ 	MOVD	16(R0), R2		// arg 3 - old
+ 	MOVW	0(R0), R0		// arg 1 - how
+ 	CALL	libc_pthread_sigmask(SB)
+-	CBZ	R0, 3(PC)		// pthread_sigmask returns an errno, not -1
++	CBZW	R0, 3(PC)		// pthread_sigmask returns an errno, not -1
+ 	MOVD	$0, R0			// crash on failure
+ 	MOVD	R0, (R0)
+ 	RET
 @@ -334,7 +334,7 @@ TEXT runtime·sigaltstack_trampoline(SB),NOSPLIT,$0
  	MOVD	8(R0), R1		// arg 2 - old
  	MOVD	0(R0), R0		// arg 1 - new

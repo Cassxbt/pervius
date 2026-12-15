@@ -1,7 +1,7 @@
-From ee2a4fcfcf32bcb72786520de75be933969373ab Mon Sep 17 00:00:00 2001
+From d815e7a77bfade3869258c682fc3df9d797ab7ef Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:40:43 -0500
-Subject: [PATCH 06/17] runtime: profile qnx/arm64 with per-thread CPU-time
+Subject: [PATCH 06/28] runtime: profile qnx/arm64 with per-thread CPU-time
  timers
 
 QNX 8 rejects setitimer(ITIMER_PROF) with EINVAL, so CPU profiles had
@@ -248,7 +248,7 @@ index ba0f28f..bc1d3ae 100644
  //go:cgo_import_dynamic libc_sysconf sysconf "libc.so.6"
  //go:cgo_import_dynamic libc_fcntl fcntl "libc.so.6"
 diff --git a/src/runtime/sys_qnx_arm64.s b/src/runtime/sys_qnx_arm64.s
-index ea79ef0..e45af6e 100644
+index 399fc7d..dedc03e 100644
 --- a/src/runtime/sys_qnx_arm64.s
 +++ b/src/runtime/sys_qnx_arm64.s
 @@ -255,6 +255,48 @@ TEXT runtime·setitimer_trampoline(SB),NOSPLIT,$0

@@ -1,7 +1,7 @@
-From bf73076e1b8a79e73ed39019f52bf8589444f1da Mon Sep 17 00:00:00 2001
+From 90e2a11a20e463eb77735b6fdfbe26c899f20c96 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 03:18:50 -0500
-Subject: [PATCH 10/17] cmd/link: link the libraries qnx dynamic imports name
+Subject: [PATCH 10/28] cmd/link: link the libraries qnx dynamic imports name
 
 QNX keeps sockets and getifaddrs in libsocket, not libc, and the host
 linker only links libraries it is told about. Pass -l for each library a

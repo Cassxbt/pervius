@@ -1,7 +1,7 @@
-From 360fd8cac2cd41d34aa8763fb0fa397e9376ebc7 Mon Sep 17 00:00:00 2001
+From 78c66cc42a3dc43593c37849a25479c41e15bdd9 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 03:18:50 -0500
-Subject: [PATCH 16/17] net: add qnx
+Subject: [PATCH 16/28] net: add qnx
 
 Interfaces and addresses come from getifaddrs. Socket options follow
 FreeBSD, whose stack QNX's io-sock derives from.

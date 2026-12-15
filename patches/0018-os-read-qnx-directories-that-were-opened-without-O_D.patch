@@ -1,7 +1,8 @@
-From e0a32013c69f15af6ba270e494320b13557d352e Mon Sep 17 00:00:00 2001
+From b39dd310df4183cdeae9d2281d170c738a7e4fa6 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 03:38:14 -0500
-Subject: [PATCH] os: read qnx directories that were opened without O_DIRECTORY
+Subject: [PATCH 18/28] os: read qnx directories that were opened without
+ O_DIRECTORY
 
 QNX's fdopendir and *at calls refuse a descriptor opened without
 O_DIRECTORY, which is how Open opens a directory. Reopen it by name with

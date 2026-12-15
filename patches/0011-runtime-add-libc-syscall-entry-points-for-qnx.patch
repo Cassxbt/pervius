@@ -1,7 +1,7 @@
-From 3883e2094fdb1865a55e9358c667a378ee557dd4 Mon Sep 17 00:00:00 2001
+From 3b59c8323f7389497455cbf3f7fcedd2c6dd2361 Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 03:18:50 -0500
-Subject: [PATCH 11/17] runtime: add libc syscall entry points for qnx
+Subject: [PATCH 11/28] runtime: add libc syscall entry points for qnx
 
 Package syscall reaches QNX through libc, as on OpenBSD. Results of the
 32-bit entry points are sign-extended, arguments past the eighth go on
@@ -158,7 +158,7 @@ index cca6f34..4152c28 100644
  
  //go:nosplit
 diff --git a/src/runtime/sys_qnx_arm64.s b/src/runtime/sys_qnx_arm64.s
-index e45af6e..4ac00f2 100644
+index dedc03e..dd62a30 100644
 --- a/src/runtime/sys_qnx_arm64.s
 +++ b/src/runtime/sys_qnx_arm64.s
 @@ -405,3 +405,338 @@ TEXT runtime·getegid_trampoline(SB),NOSPLIT,$0

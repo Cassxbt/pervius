@@ -1,7 +1,7 @@
-From f9193344d5cf6c4c838b1f2b1d60be47cc1e7a32 Mon Sep 17 00:00:00 2001
+From 8ab8e246ad40dbec5883604cba350e7086fbcb7c Mon Sep 17 00:00:00 2001
 From: cassxbt <cassxbt@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 03:18:50 -0500
-Subject: [PATCH 12/17] syscall: teach the generators about qnx
+Subject: [PATCH 12/28] syscall: teach the generators about qnx
 
 mkerrors.sh runs on a host with a QNX cross compiler and runs _errors on
 the target. It skips QNX's internal negative codes and rewrites ioctl
