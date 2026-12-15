@@ -1,34 +1,36 @@
-# Pervius
+# Pervius · Go for QNX 8.0
 
-Go for QNX 8.0. Pervius adds `GOOS=qnx` to the Go toolchain so Go programs build for QNX 8.0 on 64-bit ARM, run on its microkernel and speak its native message passing.
+**Replace a C service without rebuilding its C client.** An industrial gateway team may want Go libraries for telemetry while keeping deployed C tools and timing-critical control in native code. Pervius adds `GOOS=qnx` to Go 1.26.4 and lets Go serve the same QNX name and binary protocol as C.
 
-QNX systems are built from services that talk by synchronous messages, many of them written in C. Pervius lets a Go program serve or call those services by name, so a C service can be replaced by a Go one under the same name while its compiled C client keeps working, unchanged.
+**[See the swap](evidence/demo.log#L16-L25) · [Check the policy](evidence/policy-secure.log#L14-L25) · [Build on QEMU](#build)**
 
-> Work in progress, tested on QNX 8.0 for aarch64 in QEMU; no hardware or x86_64 yet.
+QNX 8.0 ARM64 in QEMU · simulated sensor · experimental port · [Open-Source Contribution & Ports](#hackathon)
 
-## What it shows
+## Verify the demo without an SDK
 
-Every claim below has the unedited output of a real run in [`evidence/`](evidence/).
+1. **Follow 26 °C across the swap.** [C process 3739671 stops, then Go process 4812823 answers](evidence/demo.log#L16-L25). The bridge reconnects and reapplies the last setpoint. Each invocation of the [same compiled C client](examples/run-demo.sh#L33-L36) opens a fresh connection.
+2. **Stop the bridge.** [With the bridge down](evidence/demo.log#L27-L33), the C client still reads sequences 22, 23 and 24 directly from Go. Both services implement [one contract](examples/sensor/sensor.h) under the QNX name `pervius-sensor`.
+3. **Change the client type.** On the [secure image](evidence/policy-secure.log#L14-L32), QNX refuses `intruder_t` at `name_open`. The setpoint stays at 25 °C. The same 99 °C request as `bridge_t` succeeds. On the [open image](evidence/policy-open.log#L16-L20), the forbidden write succeeds and the test correctly fails.
 
-| Claim | Proof |
+## What the runs establish
+
+| Result | Boundary |
 |---|---|
-| A C service is replaced by a Go one under the same QNX name; the unchanged C client `sensorctl` reads the restored setpoint from the new process | [`evidence/demo.log`](evidence/demo.log): the service pid changes, `setpoint 26.000 C` read back from the Go service |
-| A Go client's send times out while the service is not receiving, instead of hanging | same log: "the bridge timed out 9 times instead of hanging" |
-| Unmodified [Mochi MQTT](https://github.com/mochi-mqtt/server) v2.7.9 builds from its own source and runs on QNX, and readings recover after each part is killed | same log, last three sections |
-| A QNX security policy refuses the same client as `intruder_t` (`EPERM` at `name_open`), the refused write has no effect, and the same request then succeeds as `bridge_t` | [`evidence/policy-secure.log`](evidence/policy-secure.log) |
-| The policy check is real: on an image that enforces nothing, the same script fails | [`evidence/policy-open.log`](evidence/policy-open.log) |
-| Go's own tests for nine core packages run on QNX: 909 passed, 26 failed, 38 skipped (top-level tests). The table below gives the known causes; one DNS case was unexpected, see `evidence/README.md` | [`evidence/upstream-tests.log`](evidence/upstream-tests.log), [`evidence/README.md`](evidence/README.md) and the table below |
+| [Nine timeouts, then successful reads](evidence/demo.log#L11-L16) while recovering from a stalled C service | The timeout bounds waiting for a receiver. After receipt, release depends on the server. |
+| [Mochi MQTT v2.7.9](examples/go.mod#L12) built [directly from upstream](examples/run-demo.sh#L33) delivers readings again [after restart](evidence/demo.log#L38-L47) | Five publishes were unconfirmed. Recovery can lose samples. |
+| [QNX controls who can open the sensor channel](vm/secpol/policy.txt) | The demo broker accepts setpoints from guest publishers. The bridge sends them with its own permissions. |
+| [Nine Go packages](evidence/upstream-tests.log) recorded 909 passes, 26 failures and 38 skips at top level | **Exit 1.** One unexpected DNS case. [Reproduction and revisions](evidence/README.md) · [Limits including `os.Root`](#known-limits-on-qnx) |
 
 ## QNX technologies used
 
-| QNX feature | Where |
-|---|---|
-| Native message passing: `name_attach`, `name_open`, `MsgSend`, `MsgReceive`, `MsgReply`, `MsgError`, pulses, `MsgInfo` | `patches/0025`, `patches/0027` (Go `syscall`), [`msg/msg.go`](msg/msg.go) |
-| `TimerTimeout` armed with the send in one kernel call | `patches/0026` |
-| Security policies (`secpol`, `on -T`) built into the image with `mkqnximage --secpol` | [`vm/secpol/policy.txt`](vm/secpol/policy.txt), [`vm/make-image.sh`](vm/make-image.sh), [`examples/policy-demo.sh`](examples/policy-demo.sh) |
-| QNX's C library, `libsocket`, POSIX threads and semaphores, `qcc` linking | `patches/0001` to `0024` |
+The [C client](examples/sensor/sensorctl.c#L30-L56) uses `name_open` and `MsgSend`. The [Go replacement](examples/gosensor/main.go) uses [`msg.Listen` and `Receive`](msg/msg.go). QNX delivers the requests and replies. MQTT carries telemetry on a separate path.
 
-Without QNX message passing the demo has no mechanism: the C client and both services find each other only through `/dev/name/local/pervius-sensor`.
+| Mechanism | Where to inspect it |
+|---|---|
+| Native names, messages, replies and pulses | [QNX bindings](patches/0025-syscall-add-qnx-native-message-passing.patch) and [`MsgInfo`](patches/0027-syscall-add-qnx-MsgInfo.patch) |
+| `TimerTimeout` immediately followed by `MsgSend` on the same thread | [One runtime wrapper, two calls](patches/0026-runtime-syscall-send-with-a-timeout-in-one-qnx-call.patch#L89-L128) |
+| Channel permissions and process types | [`mkqnximage`](vm/make-image.sh), [policy](vm/secpol/policy.txt) and [`on -T` comparison](examples/policy-demo.sh#L60-L85) |
+| QNX threads, semaphores, libraries and linking | [Runtime](patches/0002-runtime-add-qnx-arm64.patch), [linker](patches/0010-cmd-link-link-the-libraries-qnx-dynamic-imports-name.patch) and [`qcc`](scripts/qnx-cc) |
 
 ## How it works
 
@@ -54,9 +56,9 @@ status, err := conn.SendTimeout(request, reply, 500*time.Millisecond)
 
 Each message starts with a little-endian `uint16` type of `0x200` or more; QNX uses the lower ones. The server accepts QNX's open message itself and refuses the other low types with `ENOSYS`. A goroutine blocked in `Receive` or `Send` holds one thread, not the scheduler: `tests/g4/msgcheck` keeps 100 of them blocked while timers run. Each costs an OS thread, though: on the test guest 2,500 sends blocked at once worked, and 3,000 failed with "failed to create new OS thread".
 
-`SendTimeout` arms the kernel timeout and sends in one call (patch 0026): armed separately, the timeout was consumed by the runtime's own kernel calls about once in a hundred sends, which then waited without bound. The calling thread masks asynchronous signals during the send. Synchronous faults remain deliverable. A server can still reply with `EINTR`. A send ends only with the reply, an error, or the timeout. (A program that calls `syscall.Exec` waits until any send in progress returns, indefinitely if it has no timeout.) The timeout always holds until the server receives the request. After that, QNX leaves it to the server: while a goroutine is in `Receive`, a `msg` server releases a client that gave up with the kernel's reason (`ETIMEDOUT`), after checking with the kernel (`MsgInfo`, patch 0027) that the client really asked, so another client cannot cancel it with a forged notice. A server that has stopped receiving, or ignores the notice, holds the client until it replies. A request that timed out may still have been carried out, so a client that retries should expect that. One call sends once and `msg` never retries; the demo's bridge sends the setpoint again on purpose after a service restart.
+`SendTimeout` calls `TimerTimeout` immediately before `MsgSend` on the same OS thread in one runtime wrapper (patch 0026). Separate trips through Go let intervening runtime calls consume the timeout. The calling thread masks asynchronous signals during the send. Synchronous faults remain deliverable. A server can still reply with `EINTR`. A send ends only with the reply, an error, or the timeout. (A program that calls `syscall.Exec` waits until any send in progress returns, indefinitely if it has no timeout.) The timeout bounds the wait for a receiver. After that, QNX leaves it to the server: while a goroutine is in `Receive`, a `msg` server releases a client that gave up with the kernel's reason (`ETIMEDOUT`), after checking with the kernel (`MsgInfo`, patch 0027) that the client really asked, so another client cannot cancel it with a forged notice. A server that has stopped receiving, or ignores the notice, holds the client until it replies. A request that timed out may still have been carried out, so a client that retries should expect that. One call sends once and `msg` never retries; the demo's bridge sends the setpoint again on purpose after a service restart.
 
-A request is answered once. A closed `Conn` refuses further use and never touches a connection opened after it; `Close` does not interrupt a send in progress, and the connection is released when that send returns.
+The package rejects a second reply to the same request. A closed `Conn` refuses new sends and repeat closes. `Close` does not interrupt a send in progress, and the connection is released when that send returns.
 
 `examples/` puts it to work on the guest:
 
@@ -83,7 +85,10 @@ Go is not a hard real-time language: timing-critical work belongs in native QNX 
 
 ## Build
 
+Start in the repository root. The walkthrough uses Docker for the VM image on every host. It replaces any existing `qnx-build` container. Check for one before running setup.
+
 Requirements:
+- Git, Docker, and a clone of [Pervius](https://github.com/Cassxbt/pervius)
 - a QNX Software Development Platform 8.0 licence (the free QNX Everywhere licence works);
 - QNX's `qcc`: on Linux, source `qnxsdp-env.sh` and `scripts/qnx-cc` uses it directly; elsewhere, Docker runs it in a container;
 - QNX Software Center 2.0.4 for Linux (`qnx-setup-2.0.4-202501021438-linux.run`, from qnx.com with the same login), saved in this folder;
@@ -102,6 +107,8 @@ vm/ssh.sh --wait && vm/ssh.sh uname -a  # once the guest is up
 (cd tests/hello && ../../scripts/pervius build -o hello .)  # a Go program for QNX 8.0 aarch64
 scripts/qnx-run tests/hello/hello                           # copy it to the guest and run it
 ```
+
+Expected output includes `QNX`, `8.0.0`, `aarch64le` and `hello from Go on QNX`. On this default guest run `examples/run-demo.sh` and look for `DEMO PASSED`. The [policy comparison](evidence/README.md) uses separate images.
 
 Tests:
 - `tests/g2/check-all.sh` runs the runtime suite on the guest, from a directory holding `run-guest.sh` and the `tests/g2` programs, plus `netpoll-ee2a`, the poller test built with the runtime before its poller fix, as a negative control.
@@ -159,10 +166,11 @@ QNX images ship no CA bundle. Programs that verify TLS certificates need `SSL_CE
 | `examples/` | The native C service, the Go bridge and service, and the recovery and policy demos |
 | `tests/` | Runtime, library and message-passing tests, the suites that run them on QNX, and a runner for Go's own tests |
 | `tools/` | Checks that measure what an application needs from QNX |
+| `evidence/` | Unedited output of the demo, policy and upstream-test runs, with the revision of each |
 
 ## Hackathon
 
-Built for the [QNX Global Hackathon](https://qnx.devpost.com/) (Open-Source Contribution & Ports), during the submission period, by cassxbt. The upstream project is Go (https://go.googlesource.com/go); this is a new repository of patches, not a fork. No pull request to Go was opened: Go accepts new ports only through its proposal process, which needs maintainers and a builder.
+Built for the [QNX Global Hackathon](https://qnx.devpost.com/) (Open-Source Contribution & Ports), during the submission period, by cassxbt. The upstream project is Go (https://go.googlesource.com/go); this is a new repository of patches, not a fork. No pull request to Go was opened: [Go’s porting policy](https://go.dev/wiki/PortingPolicy) requires an accepted proposal, maintainers and a running builder.
 
 ## Notes
 
